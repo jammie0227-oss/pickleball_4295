@@ -18,7 +18,8 @@ export default function AdminPage() {
   const [name, setName] = useState('');
   const [mapUrl, setMapUrl] = useState('');
   const [bookingUrl, setBookingUrl] = useState('');
-  const [note, setNote] = useState('');
+  const [parkingNote, setParkingNote] = useState('');
+  const [bookingNote, setBookingNote] = useState('');
   const [courtNames, setCourtNames] = useState<string[]>([]);
   const [newCourtInput, setNewCourtInput] = useState('');
 
@@ -49,7 +50,7 @@ export default function AdminPage() {
 
   // --- 場地管理邏輯 ---
   const openAddModal = () => {
-    setEditingId(null); setName(''); setMapUrl(''); setBookingUrl(''); setCourtNames([]);setNote('');
+    setEditingId(null); setName(''); setMapUrl(''); setBookingUrl(''); setCourtNames([]);setParkingNote('');;setBookingNote('');
     setWeekdayPricing(getEmptyDayPricing()); setSaturdayPricing(getEmptyDayPricing()); setSundayPricing(getEmptyDayPricing());
     setSelectedHours([]); setIsModalOpen(true);
   };
@@ -57,7 +58,8 @@ export default function AdminPage() {
   const openEditModal = (venue: any) => {
     setEditingId(venue.id); setName(venue.name); setMapUrl(venue.mapUrl || ''); setBookingUrl(venue.bookingUrl || '');
     setCourtNames(venue.courtNames || []);
-    setNote(venue.note || '');
+    setParkingNote(typeof venue.parkingNote === 'string' ? venue.parkingNote : ''); // ✨ 讀取舊資料
+    setBookingNote(typeof venue.bookingNote === 'string' ? venue.bookingNote : ''); // ✨ 讀取舊資料
     setWeekdayPricing(venue.weekdayPricing || getEmptyDayPricing());
     setSaturdayPricing(venue.saturdayPricing || venue.weekendPricing || getEmptyDayPricing());
     setSundayPricing(venue.sundayPricing || venue.weekendPricing || getEmptyDayPricing());
@@ -106,7 +108,8 @@ export default function AdminPage() {
       name: (name || '').trim(), 
       mapUrl: (mapUrl || '').trim(), 
       bookingUrl: (bookingUrl || '').trim(), 
-      note: typeof note === 'string' ? note.trim() : '',
+      parkingNote: typeof parkingNote === 'string' ? parkingNote.trim() : '', 
+      bookingNote: typeof bookingNote === 'string' ? bookingNote.trim() : '',
       courtNames, 
       maxCourts: courtNames.length, 
       weekdayPricing, saturdayPricing, sundayPricing 
@@ -480,10 +483,14 @@ export default function AdminPage() {
                     </div>
                   </div>
                   {/* ✨ 新增：備註欄位 */}
-                  <div>
-                    <label className="block text-xs font-bold text-gray-500 mb-1.5">📝 場地備註資訊</label>
-                    <input type="text" value={note} onChange={e => setNote(e.target.value)} placeholder="例: 停車場在後門、需先到櫃台換證" className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm text-gray-800 font-bold focus:outline-none focus:border-emerald-400" />
-                  </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-500 mb-1.5">🚗 停車備註 (將自動顯示於提醒訊息)</label>
+                      <input type="text" value={parkingNote} onChange={e => setParkingNote(e.target.value)} placeholder="例: 停車場在後門，一小時20元" className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm text-gray-800 font-bold focus:outline-none focus:border-emerald-400" />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-500 mb-1.5">📝 一般預約備註</label>
+                      <input type="text" value={bookingNote} onChange={e => setBookingNote(e.target.value)} placeholder="例: 需先到櫃台報電話換證" className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm text-gray-800 font-bold focus:outline-none focus:border-emerald-400" />
+                    </div>
                 </div>
                 <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
                   <label className="block text-xs font-bold text-gray-500 mb-2">場地選項 (至少新增一個)</label>

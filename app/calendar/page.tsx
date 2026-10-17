@@ -81,13 +81,15 @@ export default function CalendarPage() {
     setMultiSelectedDates([]);
     setMultiSelectCount(1);
   };
+  
   // ✨ 管理員專屬：幫別人報名（任何日期，包括已過期）
   const handleAdminSignup = async (targetUserId: string, count: number) => {
     if (!selectedDateStr || !targetUserId) return;
     const targetUser = allUsers.find(u => u.id === targetUserId);
     if (!targetUser) return;
     const docRef = doc(db, 'events', selectedDateStr);
-    const currentPlayers = (monthData[selectedDateStr] || { players: [] }).players;
+      // ✨ 加上問號 ?. 和 || []，確保無論如何 currentPlayers 絕對是個陣列
+    const currentPlayers = monthData[selectedDateStr]?.players || [];
     const updatedPlayers = currentPlayers.filter((p: any) => p.id !== targetUserId);
     updatedPlayers.push({ ...targetUser, count, hasPaid: false });
     await setDoc(docRef, { players: updatedPlayers }, { merge: true });
@@ -137,6 +139,7 @@ export default function CalendarPage() {
   const [isSettingHost, setIsSettingHost] = useState(false);
   const [hostVenue, setHostVenue] = useState('');
   const [hostCourtsInfo, setHostCourtsInfo] = useState<{name: string, start: number, end: number}[]>([]);
+  const [hostNote, setHostNote] = useState(''); // ✨ 每日揪團的專屬備註
   const [hostPrice, setHostPrice] = useState(0);
 
   const getCalendarGrid = () => {
@@ -156,7 +159,14 @@ export default function CalendarPage() {
 
   const handlePrevMonth = () => { if (viewMonth === 0) { setViewMonth(11); setViewYear(viewYear - 1); } else { setViewMonth(viewMonth - 1); } };
   const handleNextMonth = () => { if (viewMonth === 11) { setViewMonth(0); setViewYear(viewYear + 1); } else { setViewMonth(viewMonth + 1); } };
-
+  useEffect(() => {
+    if (selectedDateStr) {
+      const dayData = monthData[selectedDateStr] || {};
+      setHostNote(dayData.hostNote || '');
+    } else {
+      setHostNote('');
+    }
+  }, [selectedDateStr, monthData]);
   useEffect(() => {
     const unsubEvents = onSnapshot(collection(db, 'events'), (snapshot) => {
       const newData: Record<string, any> = {};
@@ -217,10 +227,10 @@ export default function CalendarPage() {
   const isAdmin = currentFullUser?.avatar === '🌟';
 
   const selectedDayData = selectedDateStr ? (monthData[selectedDateStr] || { players: [] }) : { players: [] };
-  const hasSignedUpSelected = selectedDayData.players.some((user: any) => user.id === currentUser.id);
+  const hasSignedUpSelected = (selectedDayData.players || []).some((user: any) => user.id === currentUser.id);
   const isPastSelected = selectedDateStr ? new Date(selectedDateStr) < todayObj : false;
-  const selectedTotalPlayers = selectedDayData.players.reduce((sum: number, p: any) => sum + (p.count || 1), 0);
-  const myRecord = selectedDayData.players.find((p: any) => p.id === currentUser.id);
+  const selectedTotalPlayers = (selectedDayData.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0);
+  const myRecord = (selectedDayData.players || []).find((p: any) => p.id === currentUser.id);
   const myCount = myRecord ? (myRecord.count || 1) : 0;
   
   const selectedDateObj = selectedDateStr ? new Date(selectedDateStr) : new Date();
@@ -294,7 +304,8 @@ export default function CalendarPage() {
       timeInfo: { start: minStart, end: maxEnd, hours: maxEnd - minStart },
       hostCourtsInfo: hostCourtsInfo,
       totalPrice: hostPrice,
-      venue: selectedVenueData
+      venue: selectedVenueData,
+      hostNote: typeof hostNote === 'string' ? hostNote.trim() : ''
     }, { merge: true });
     setIsSettingHost(false);
   };
@@ -392,11 +403,11 @@ export default function CalendarPage() {
 
   myHostedDates.forEach(date => {
     const event = monthData[date];
-    const totalPlayersCount = event.players.reduce((sum: number, p: any) => sum + (p.count || 1), 0);
-    const pricePerPerson = Math.ceil(event.totalPrice / (totalPlayersCount || 1));
+    const totalPlayersCount = (event.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0);
+    const pricePerPerson = Math.ceil((event.players || []) / (totalPlayersCount || 1));
 
-    const paidPlayers = event.players.filter((p: any) => p.hasPaid || p.id === currentUser.id);
-    const otherPlayers = event.players.filter((p: any) => p.id !== currentUser.id);
+    const paidPlayers = (event.players || []).filter((p: any) => p.hasPaid || p.id === currentUser.id);
+    const otherPlayers = (event.players || []).filter((p: any) => p.id !== currentUser.id);
     
     const totalCollected = paidPlayers.reduce((sum: number, p: any) => sum + (p.count || 1) * pricePerPerson, 0);
     const isCompleted = otherPlayers.length > 0 && otherPlayers.every((p: any) => p.hasPaid);
@@ -438,7 +449,7 @@ export default function CalendarPage() {
   // --- ✨ 新增：剪貼簿與罐頭訊息產生器 ---
   const handleCopyText = (text: string) => {
     if (navigator.clipboard) {
-      navigator.clipboard.writeText(text).then(() => alert('📋 已成功複製到剪貼簿！可以去 LINE 貼上了！'))
+      navigator.clipboard.writeText(text).then(() => alert('📋 已成功複製到剪貼簿！'))
         .catch(() => alert('複製失敗，請確認瀏覽器權限。'));
     } else {
       alert('您的瀏覽器不支援一鍵複製，請手動圈選複製。');
@@ -446,29 +457,50 @@ export default function CalendarPage() {
   };
 
   const getReminderMsg = (dateStr: string, event: any) => {
-    const courts = event.hostCourtsInfo?.map((c:any) => `${c.name}(${c.start}:00-${c.end}:00)`).join(', ') || '未指定';
-    const players = (event.players || []).map((p:any) => `${p.name}${p.count > 1 ? `(+${p.count})` : ''}`).join(', ');
-    const totalPlayers = (event.players || []).reduce((sum:number, p:any) => sum + (p.count || 1), 0);
-    
-    const mapLink = event.venue?.name 
-      ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(event.venue?.name)}`
-      : '未指定地點';
-
+    // 1. 日期
     const dateObj = new Date(dateStr);
     const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
-    const dayOfWeek = dayNames[dateObj.getDay()];
-    const displayDate = `${dateStr} (${dayOfWeek})`;
+    const displayDate = `${dateStr} (${dayNames[dateObj.getDay()]})`;
 
-    // ✨ 請替換成你們專屬的網址
-    const appUrl = 'https://pickleball-4295.vercel.app';
+    // 2. 統整時間
+    let timeStr = '未指定';
+    if (event.hostCourtsInfo && event.hostCourtsInfo.length > 0) {
+      const minStart = Math.min(...event.hostCourtsInfo.map((c:any) => c.start));
+      const maxEnd = Math.max(...event.hostCourtsInfo.map((c:any) => c.end));
+      timeStr = `${minStart}:00 - ${maxEnd}:00`;
+    }
 
-    // 移除了帶水提醒，加上系統連結
-    return `📢 【打球提醒】\n📅 日期：${displayDate}\n📍 地點：${event.venue?.name} ( ${mapLink} )\n🎾 場地：${courts}\n👥 名單 (${totalPlayers}人)：${players}\n🔗 系統連結：${appUrl}`;
+    // 3. 名單
+    const players = (event.players || []).map((p:any) => `${p.name}${p.count > 1 ? `(+${p.count})` : ''}`).join(', ');
+    const totalPlayers = (event.players || []).reduce((sum:number, p:any) => sum + (p.count || 1), 0);
+    const playersInfo = `${players} (共 ${totalPlayers} 人)`;
+
+    // 💡 關鍵升級：直接比對全域的 venues 陣列，抓取「最新」的場地資訊，突破快照限制！
+    const liveVenue = venues.find((v: any) => v.id === event.venue?.id) || event.venue;
+
+    // 4. 地點名稱與場地 (改用 liveVenue)
+    const venueName = liveVenue?.name || '未指定地點';
+    const courts = event.hostCourtsInfo?.map((c:any) => `${c.name}(${c.start}:00-${c.end}:00)`).join(', ') || '';
+
+    // 5. 停車備註 (改用 liveVenue)
+    const parkingInfo = liveVenue?.parkingNote ? `\n🚗 停車：${liveVenue.parkingNote}` : '';
+
+    // 6. 主揪備註 (你剛剛漏掉的教練課/新手友善備註，補在這裡)
+    const hostNoteStr = event.hostNote ? `\n📝 備註：${event.hostNote}` : '';
+
+    // 7. 系統與地圖連結
+    const appUrl = 'https://pickleball-4295.vercel.app/calendar'; 
+    const mapLink = liveVenue?.name 
+      ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(liveVenue.name)}`
+      : '無地圖連結';
+
+    // ✨ 最終輸出：地點、場地、停車、主揪備註一次到位
+    return `📢 【打球提醒】\n📅 日期：${displayDate} ${timeStr}\n👥 名單：${playersInfo}\n📍 地點：${venueName} 🎾 ${courts}${parkingInfo}${hostNoteStr}\n\n🗺️ 地圖導航：${mapLink}\n🔗 系統連結：${appUrl}`;
   };
 
   const getPaymentMsg = (dateStr: string, event: any) => {
-    const players = event.players.map((p:any) => `${p.name}${p.count > 1 ? `(+${p.count})` : ''}`).join(', ');
-    const totalPlayers = event.players.reduce((sum:number, p:any) => sum + (p.count || 1), 0);
+    const players = (event.players || []).map((p:any) => `${p.name}${p.count > 1 ? `(+${p.count})` : ''}`).join(', ');
+    const totalPlayers = (event.players || []).reduce((sum:number, p:any) => sum + (p.count || 1), 0);
     
     // 計算費用
     const totalPrice = event.totalPrice || 0;
@@ -675,11 +707,18 @@ export default function CalendarPage() {
                   <div className="flex space-x-1">
                     {venue.mapUrl && <a href={venue.mapUrl} target="_blank" rel="noreferrer" className="w-7 h-7 bg-gray-50 border border-gray-100 flex items-center justify-center rounded-full hover:bg-gray-100 transition-colors shadow-sm text-xs" title="導航">🗺️</a>}
                     {venue.bookingUrl && <a href={venue.bookingUrl} target="_blank" rel="noreferrer" className="w-7 h-7 bg-gray-50 border border-gray-100 flex items-center justify-center rounded-full hover:bg-gray-100 transition-colors shadow-sm text-xs" title="預約">🔗</a>}
-                    {typeof venue.note === 'string' && venue.note.trim() !== '' ? (
-                      <span className="ml-1 px-2 py-1 bg-emerald-50 text-emerald-600 border border-emerald-100 text-[10px] font-bold rounded-lg shadow-sm truncate max-w-[120px]">
-                        {venue.note}
+                    {/* ✨ 停車備註 (藍色) */}
+                    {typeof venue.parkingNote === 'string' && venue.parkingNote.trim() !== '' && (
+                      <span className="ml-1 px-2 py-1 bg-blue-50 text-blue-600 border border-blue-100 text-[10px] font-bold rounded-lg shadow-sm truncate max-w-[100px]" title={venue.parkingNote}>
+                        🚗 {venue.parkingNote}
                       </span>
-                    ) : null}
+                    )}
+                    {/* ✨ 一般備註 (綠色) */}
+                    {typeof venue.bookingNote === 'string' && venue.bookingNote.trim() !== '' && (
+                      <span className="ml-1 px-2 py-1 bg-emerald-50 text-emerald-600 border border-emerald-100 text-[10px] font-bold rounded-lg shadow-sm truncate max-w-[100px]" title={venue.bookingNote}>
+                        📝 {venue.bookingNote}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -797,6 +836,11 @@ export default function CalendarPage() {
                     ) : (
                       <span className="text-xs text-gray-500">尚無詳細場地時間資料</span>
                     )}
+                    {selectedDayData.hostNote && (
+                      <div className="bg-amber-50 text-amber-700 border border-amber-200 px-3 py-2 rounded-xl text-sm font-bold mt-2 shadow-sm">
+                        📢 備註：{selectedDayData.hostNote}
+                      </div>
+                    )}
                   </div>
 
                   <div className="bg-white rounded-xl p-3 border border-emerald-50 mt-2">
@@ -858,6 +902,22 @@ export default function CalendarPage() {
 
                     {(hostCourtsInfo || []).length > 0 && (
                       <div className="bg-gray-50 p-3 rounded-xl border border-gray-200 space-y-3">
+                        
+                        {/* ✨ 備註區塊 (去掉了多餘的背景色，直接融入外層大框) */}
+                        <div>
+                          <label className="block text-xs font-bold text-gray-500 mb-1.5">📝 本團備註 (例如：教練課、新手友善)</label>
+                          <input 
+                            type="text" 
+                            value={hostNote} 
+                            onChange={e => setHostNote(e.target.value)} 
+                            placeholder="請輸入本團注意事項..." 
+                            className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-800 font-bold focus:outline-none focus:border-emerald-400"
+                          />
+                        </div>
+
+                        {/* 可以加一條極細的分隔線，讓版面更清楚 */}
+                        <hr className="border-gray-200" />
+
                         <label className="block text-xs font-bold text-gray-500">個別設定時間</label>
                         {(hostCourtsInfo || []).map(court => (
                           <div key={court.name} className="flex justify-between items-center bg-white p-2.5 rounded-lg border border-gray-200 shadow-sm">
@@ -898,7 +958,7 @@ export default function CalendarPage() {
                 </h4>
                 
                 <div className="space-y-3 mb-4">
-                  {selectedDayData.players.map((user: any, idx: number) => {
+                  {(selectedDayData.players|| []).map((user: any, idx: number) => {
                     const isHostEvent = selectedDayData.isBooked && selectedDayData.host?.id === currentUser.id;
                     const canTogglePayment = user.id === currentUser.id || isHostEvent;
                     const isThisUserHost = selectedDayData.isBooked && selectedDayData.host?.id === user.id;
