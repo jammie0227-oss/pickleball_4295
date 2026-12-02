@@ -1132,8 +1132,10 @@ export default function CalendarPage() {
                         <div className="flex items-center space-x-3">
                           <div className={`w-10 h-10 rounded-full flex items-center justify-center text-lg ${user.color || 'bg-blue-100'}`}>{user.avatar}</div>
                           <div className="flex flex-col">
-                            <span className="font-bold text-gray-700 text-sm">{user.name} {user.id === currentUser.id && '(你)'}</span>
-                            <span className="text-xs font-bold text-blue-600 mt-0.5">+{user.count || 1} 人</span>
+                            <span className="font-bold text-gray-700 text-sm whitespace-nowrap">
+                              {user.name}{user.id === currentUser.id && '(你)'}
+                              <span className="text-xs font-bold text-blue-600 ml-1">+{user.count || 1}</span>
+                            </span>
                             {selectedDayData.isBooked && (
                               <span className="text-xs font-bold text-gray-600 mt-0.5">
                                 ${playerFee}{!userIsFull && ` · ${fmtRange(userRange)}`}
@@ -1141,6 +1143,7 @@ export default function CalendarPage() {
                             )}
                           </div>
                         </div>
+                        <div className="flex items-center justify-end gap-1.5 shrink-0">
                         {canEditHours && feeInfo.hours.length > 0 && (
                           <div className="flex items-center space-x-1">
                             <select
@@ -1181,13 +1184,13 @@ export default function CalendarPage() {
                             <button 
                               onClick={() => canTogglePayment && handleTogglePayment(selectedDateStr, user.id, user.hasPaid)}
                               disabled={!canTogglePayment}
-                              className={`px-3 py-1.5 rounded-lg text-xs font-bold shadow-sm transition-all ${
-                                user.hasPaid 
+                              className={`px-2 py-1 rounded-lg text-xs font-bold shadow-sm transition-all whitespace-nowrap ${
+                                user.hasPaid
                                   ? 'bg-emerald-500 text-white border border-emerald-600' 
                                   : 'bg-gray-100 text-gray-500 border border-gray-200 hover:bg-gray-200'
                               } ${!canTogglePayment ? 'cursor-not-allowed opacity-80' : 'active:scale-95'}`}
                             >
-                              {user.hasPaid ? '✅ 已付清' : '❌ 未付款'}
+                              {user.hasPaid ? '已付' : '未付'}
                             </button>
                           )}
                           </>
@@ -1197,12 +1200,14 @@ export default function CalendarPage() {
                           {isAdmin && (
                             <button 
                               onClick={() => handleAdminRemovePlayer(selectedDateStr, user)} 
-                              className="ml-2 px-3 py-1.5 rounded-lg text-[10px] font-bold bg-red-50 text-red-600 border border-red-200 active:scale-95 transition-transform shadow-sm hover:bg-red-100"
+                              aria-label="刪除"
+                              className="px-2 py-1 rounded-lg text-xs font-bold bg-red-50 text-red-600 border border-red-200 active:scale-95 transition-transform shadow-sm hover:bg-red-100"
                             >
-                              刪除
+                              ✕
                             </button>
                           )}
                         </>
+                        </div>
                       </div>
                     );
                   })}
