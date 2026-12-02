@@ -43,7 +43,110 @@ const formatDate = (date: Date) => {
   return `${y}-${m}-${d}`;
 };
 
-const getEmptyDayPricing = () => Array(24).fill({ isOpen: false, price: 0 });
+type HourPricing = { isOpen: boolean; price: number };
+const normalizeDayPricing = (pricing: unknown): HourPricing[] => {
+  const entries: unknown[] = Array.isArray(pricing)
+    ? pricing
+    : pricing && typeof pricing === 'object'
+      ? Object.values(pricing as Record<string, unknown>)
+      : [];
+  return Array.from({ length: 24 }, (_, hour) => {
+    const entry = entries[hour] as Partial<HourPricing> | undefined;
+    return { isOpen: Boolean(entry?.isOpen), price: Number(entry?.price) || 0 };
+  });
+};
+
+// 場地時段正規化（相容跨夜：結束 <= 開始時視為隔天，例如 22 → 24）
+const normCourtRange = (c: any): { s: number; e: number } | null => {
+  const s = Number(c?.start);
+  const e = Number(c?.end);
+  if (!Number.isFinite(s) || !Number.isFinite(e)) return null;
+  return { s, e: e <= s ? e + 24 : e };
+};
+
+// 逐小時計算場地費（key 為正規化小時，跨夜時可 >= 24）
+const computeHourCosts = (venue: any, dateStr: string, courts: any[]): Record<number, number> => {
+  const result: Record<number, number> = {};
+  if (!venue || !dateStr) return result;
+  const dayOfWeek = new Date(dateStr).getDay();
+  const pricingKey = dayOfWeek === 6 ? 'saturdayPricing' : dayOfWeek === 0 ? 'sundayPricing' : 'weekdayPricing';
+  const defaultPricing = normalizeDayPricing(
+    pricingKey === 'weekdayPricing'
+      ? venue.weekdayPricing
+      : pricingKey === 'saturdayPricing'
+        ? venue.saturdayPricing || venue.weekendPricing
+        : venue.sundayPricing || venue.weekendPricing
+  );
+  (courts || []).forEach((court: any) => {
+    const r = normCourtRange(court);
+    if (!r) return;
+    const courtPricing = normalizeDayPricing(venue.courtPricing?.[court.name]?.[pricingKey] || defaultPricing);
+    for (let h = r.s; h < r.e; h++) {
+      const hp = courtPricing[h % 24];
+      result[h] = (result[h] || 0) + (hp?.isOpen ? Number(hp.price) || 0 : 0);
+    }
+  });
+  return result;
+};
+
+const fmtHour = (h: number) => `${h % 24}`;
+const fmtRange = (r: { s: number; e: number }) => `${fmtHour(r.s)}-${fmtHour(r.e)}`;
+
+// 依每位球友實際打球時段，逐小時分攤場地費
+const getFeeInfo = (event: any) => {
+  const courts = Array.isArray(event?.hostCourtsInfo) ? event.hostCourtsInfo : [];
+  const players = Array.isArray(event?.players) ? event.players : [];
+  const totalPrice = Number(event?.totalPrice) || 0;
+  const ranges = courts.map(normCourtRange).filter(Boolean) as { s: number; e: number }[];
+  const minS = ranges.length > 0 ? Math.min(...ranges.map(r => r.s)) : 0;
+  const maxE = ranges.length > 0 ? Math.max(...ranges.map(r => r.e)) : 0;
+  const hours: number[] = [];
+  for (let h = minS; h < maxE; h++) hours.push(h);
+
+  const coverCount = (h: number) => ranges.filter(r => h >= r.s && h < r.e).length;
+  const totalCourtHours = hours.reduce((sum, h) => sum + coverCount(h), 0);
+  const stored = event?.hourCosts && typeof event.hourCosts === 'object' ? event.hourCosts : null;
+  // 舊資料沒有逐小時費用快照時，依場地數量比例拆分總費用
+  const costOf = (h: number): number =>
+    stored && typeof stored[h] === 'number'
+      ? stored[h]
+      : totalCourtHours > 0 ? (totalPrice * coverCount(h)) / totalCourtHours : 0;
+
+  const getRange = (p: any): { s: number; e: number } => {
+    const pr = p?.playRange;
+    if (pr && typeof pr.start === 'number' && typeof pr.end === 'number') {
+      return { s: Math.max(minS, pr.start), e: Math.min(maxE, pr.end) };
+    }
+    if (typeof p?.playHours === 'number') return { s: minS, e: Math.min(maxE, minS + p.playHours) };
+    return { s: minS, e: maxE };
+  };
+  const isFull = (p: any) => {
+    const r = getRange(p);
+    return r.s <= minS && r.e >= maxE;
+  };
+  const covers = (p: any, h: number) => { const r = getRange(p); return h >= r.s && h < r.e; };
+
+  const totalCount = players.reduce((sum: number, p: any) => sum + (p.count || 1), 0) || 1;
+  const headcount: Record<number, number> = {};
+  hours.forEach(h => {
+    headcount[h] = players.reduce((sum: number, p: any) => sum + (covers(p, h) ? (p.count || 1) : 0), 0);
+  });
+  // 該小時沒人打的場地費，平均分給所有人
+  const unallocated = hours.reduce((sum, h) => sum + (headcount[h] === 0 ? costOf(h) : 0), 0);
+
+  const getPlayerFee = (p: any): number => {
+    if (hours.length === 0) return Math.ceil((totalPrice / totalCount) * (p.count || 1));
+    const mine = hours.filter(h => covers(p, h));
+    if (mine.length === 0) return 0;
+    const perHead = mine.reduce((sum, h) => sum + costOf(h) / headcount[h], 0) + unallocated / totalCount;
+    return Math.ceil(perHead * (p.count || 1));
+  };
+  const fullFee = hours.length === 0
+    ? Math.ceil(totalPrice / totalCount)
+    : Math.ceil(hours.reduce((sum, h) => sum + (headcount[h] > 0 ? costOf(h) / headcount[h] : 0), 0) + unallocated / totalCount);
+
+  return { hours, minS, maxE, getRange, isFull, getPlayerFee, fullFee };
+};
 
 export default function CalendarPage() {
   const router = useRouter();
@@ -60,6 +163,7 @@ export default function CalendarPage() {
   const [multiSelectedDates, setMultiSelectedDates] = useState<string[]>([]);
   const [multiSelectCount, setMultiSelectCount] = useState(1);
   const [adminSignupTarget, setAdminSignupTarget] = useState<string>('');
+  const [adminSignupCount, setAdminSignupCount] = useState(1);
 
   // ✨ 2. 多天報名的送出函式 (放在 handleBecomeHost 的上方或附近即可)
   const handleMultiSubmit = async () => {
@@ -69,7 +173,7 @@ export default function CalendarPage() {
       const eventData = monthData[dateStr] || { players: [] };
       
       // 濾掉自己舊的紀錄，換上新的人數
-      const updatedPlayers = eventData.players.filter((p: any) => p.id !== currentUser.id);
+      const updatedPlayers = (eventData.players || []).filter((p: any) => p.id !== currentUser.id);
       updatedPlayers.push({ ...currentFullUser, count: multiSelectCount, hasPaid: false });
       
       return setDoc(docRef, { players: updatedPlayers }, { merge: true });
@@ -105,7 +209,7 @@ export default function CalendarPage() {
     if (!eventData) return;
 
     // 濾掉這個人，保留其他人
-    const updatedPlayers = eventData.players.filter((p: any) => p.id !== playerToRemove.id);
+    const updatedPlayers = (eventData.players || []).filter((p: any) => p.id !== playerToRemove.id);
     
     // 更新回資料庫
     await setDoc(docRef, { players: updatedPlayers }, { merge: true });
@@ -196,23 +300,9 @@ export default function CalendarPage() {
   // ✨ 精準計價引擎：支援跨夜加總
   useEffect(() => {
     const venue = venues.find(v => v.id === hostVenue);
-    if (venue && selectedDateStr && hostCourtsInfo.length > 0) {
-      const dayOfWeek = new Date(selectedDateStr).getDay(); 
-      let pricingArray = venue.weekdayPricing || getEmptyDayPricing();
-      if (dayOfWeek === 6) pricingArray = venue.saturdayPricing || venue.weekendPricing || getEmptyDayPricing();
-      if (dayOfWeek === 0) pricingArray = venue.sundayPricing || venue.weekendPricing || getEmptyDayPricing();
-
-      let total = 0;
-      hostCourtsInfo.forEach(court => {
-        let currentHour = court.start;
-        // 💡 使用 while 迴圈，如果是 23 到 1，會依序跑 23 -> 0，然後在 1 停下
-        while (currentHour !== court.end) {
-          if (pricingArray[currentHour] && pricingArray[currentHour].isOpen) {
-            total += pricingArray[currentHour].price;
-          }
-          currentHour = (currentHour + 1) % 24;
-        }
-      });
+    const courts = hostCourtsInfo || [];
+    if (venue && selectedDateStr && courts.length > 0) {
+      const total = Object.values(computeHourCosts(venue, selectedDateStr, courts)).reduce((sum, v) => sum + v, 0);
       setHostPrice(total);
     } else {
       setHostPrice(0);
@@ -240,15 +330,16 @@ export default function CalendarPage() {
   const handleSignup = async (count: number) => {
     if (!selectedDateStr) return;
     const docRef = doc(db, 'events', selectedDateStr);
-    const updatedPlayers = selectedDayData.players.filter((p: any) => p.id !== currentUser.id);
-    updatedPlayers.push({ ...currentFullUser, count, hasPaid: false });
+    const updatedPlayers = (selectedDayData.players || []).filter((p: any) => p.id !== currentUser.id);
+    const prevRecord = (selectedDayData.players || []).find((p: any) => p.id === currentUser.id);
+    updatedPlayers.push({ ...currentFullUser, count, hasPaid: prevRecord?.hasPaid ?? false, playHours: prevRecord?.playHours ?? null, playRange: prevRecord?.playRange ?? null });
     await setDoc(docRef, { players: updatedPlayers }, { merge: true });
   };
 
   const handleCancel = async () => {
     if (!selectedDateStr) return;
     const docRef = doc(db, 'events', selectedDateStr);
-    const updatedPlayers = selectedDayData.players.filter((p: any) => p.id !== currentUser.id);
+    const updatedPlayers = (selectedDayData.players || []).filter((p: any) => p.id !== currentUser.id);
     if (updatedPlayers.length === 0) await setDoc(docRef, { players: updatedPlayers, isBooked: false, host: null }, { merge: true });
     else await setDoc(docRef, { players: updatedPlayers }, { merge: true });
   };
@@ -262,10 +353,20 @@ export default function CalendarPage() {
     const event = monthData[dateStr];
     if (!event) return;
 
-    const updatedPlayers = event.players.map((p: any) => 
+    const updatedPlayers = (event.players || []).map((p: any) => 
       p.id === playerId ? { ...p, hasPaid: !currentPaidStatus } : p
     );
     await setDoc(docRef, { players: updatedPlayers }, { merge: true });
+  };
+
+  const handleChangePlayRange = async (dateStr: string, playerId: string, range: { start: number; end: number } | null) => {
+    if (!dateStr) return;
+    const event = monthData[dateStr];
+    if (!event) return;
+    const updatedPlayers = (event.players || []).map((p: any) =>
+      p.id === playerId ? { ...p, playRange: range, playHours: null } : p
+    );
+    await setDoc(doc(db, 'events', dateStr), { players: updatedPlayers }, { merge: true });
   };
 
   const handleCourtToggle = (courtName: string) => {
@@ -304,6 +405,7 @@ export default function CalendarPage() {
       timeInfo: { start: minStart, end: maxEnd, hours: maxEnd - minStart },
       hostCourtsInfo: hostCourtsInfo,
       totalPrice: hostPrice,
+      hourCosts: computeHourCosts(selectedVenueData, selectedDateStr, hostCourtsInfo),
       venue: selectedVenueData,
       hostNote: typeof hostNote === 'string' ? hostNote.trim() : ''
     }, { merge: true });
@@ -404,37 +506,77 @@ export default function CalendarPage() {
   myHostedDates.forEach(date => {
     const event = monthData[date];
     const totalPlayersCount = (event.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0);
-    const pricePerPerson = Math.ceil((event.players || []) / (totalPlayersCount || 1));
+    const feeInfo = getFeeInfo(event);
+    const pricePerPerson = feeInfo.fullFee;
 
     const paidPlayers = (event.players || []).filter((p: any) => p.hasPaid || p.id === currentUser.id);
     const otherPlayers = (event.players || []).filter((p: any) => p.id !== currentUser.id);
     
-    const totalCollected = paidPlayers.reduce((sum: number, p: any) => sum + (p.count || 1) * pricePerPerson, 0);
+    const totalCollected = paidPlayers.reduce((sum: number, p: any) => sum + feeInfo.getPlayerFee(p), 0);
     const isCompleted = otherPlayers.length > 0 && otherPlayers.every((p: any) => p.hasPaid);
 
-    const ledgerItem = { date, event, totalPlayersCount, pricePerPerson, totalCollected, otherPlayers, isCompleted };
+    const ledgerItem = { date, event, totalPlayersCount, pricePerPerson, feeInfo, totalCollected, otherPlayers, isCompleted };
     if (isCompleted) completedLedgers.push(ledgerItem);
     else ongoingLedgers.push(ledgerItem);
   });
 
   // 場地課表的輔助函式
+  // 費率分組：相同費率的場地合併為同一組
+  const getPricingGroups = (venue: any) => {
+    const defWeek = normalizeDayPricing(venue.weekdayPricing);
+    const defSat = normalizeDayPricing(venue.saturdayPricing || venue.weekendPricing);
+    const defSun = normalizeDayPricing(venue.sundayPricing || venue.weekendPricing);
+    const rawCourts = Array.isArray(venue.courts) ? venue.courts : Object.values(venue.courts || {});
+    const courtNames: string[] = rawCourts
+      .map((c: any) => (typeof c === 'string' ? c : c?.name))
+      .filter((n: any) => typeof n === 'string' && n.trim() !== '');
+    const groups: { names: string[]; key: string; wDay: HourPricing[]; sat: HourPricing[]; sun: HourPricing[] }[] = [];
+    const list = courtNames.length > 0 ? courtNames : [''];
+    list.forEach(name => {
+      const o = name ? venue.courtPricing?.[name] : null;
+      const wDay = o?.weekdayPricing ? normalizeDayPricing(o.weekdayPricing) : defWeek;
+      const sat = o?.saturdayPricing ? normalizeDayPricing(o.saturdayPricing) : defSat;
+      const sun = o?.sundayPricing ? normalizeDayPricing(o.sundayPricing) : defSun;
+      const key = JSON.stringify([wDay, sat, sun]);
+      const found = groups.find(g => g.key === key);
+      if (found) { if (name) found.names.push(name); }
+      else groups.push({ names: name ? [name] : [], key, wDay, sat, sun });
+    });
+    return groups;
+  };
+
   const getSummaryBlocks = (venue: any) => {
-    const blocks = []; let currentBlock: any = null;
-    const wDay = venue.weekdayPricing || getEmptyDayPricing(); const sat = venue.saturdayPricing || venue.weekendPricing || getEmptyDayPricing(); const sun = venue.sundayPricing || venue.weekendPricing || getEmptyDayPricing();
+    const groups = getPricingGroups(venue);
+    const blocks: any[] = []; let currentBlock: any = null;
     for (let i = 0; i < 24; i++) {
-      const hash = `${wDay[i].isOpen}-${wDay[i].price}-${sat[i].isOpen}-${sat[i].price}-${sun[i].isOpen}-${sun[i].price}`;
-      if (!currentBlock) currentBlock = { start: i, end: i + 1, hash, wDay: wDay[i], sat: sat[i], sun: sun[i] };
-      else if (currentBlock.hash === hash) currentBlock.end = i + 1;
-      else { blocks.push(currentBlock); currentBlock = { start: i, end: i + 1, hash, wDay: wDay[i], sat: sat[i], sun: sun[i] }; }
+      const cells = {
+        wDay: groups.map(g => g.wDay[i]),
+        sat: groups.map(g => g.sat[i]),
+        sun: groups.map(g => g.sun[i]),
+      };
+      const hash = JSON.stringify(cells);
+      if (currentBlock && currentBlock.hash === hash) currentBlock.end = i + 1;
+      else { if (currentBlock) blocks.push(currentBlock); currentBlock = { start: i, end: i + 1, hash, ...cells }; }
     }
     if (currentBlock) blocks.push(currentBlock);
-    return blocks.filter(b => b.wDay.isOpen || b.sat.isOpen || b.sun.isOpen);
+    return blocks.filter(b => [...b.wDay, ...b.sat, ...b.sun].some((c: HourPricing) => c.isOpen));
+  };
+
+  // 單一格子文字：價格相同顯示單價，不同以 / 並列，未開放顯示 -
+  const formatCell = (cells: HourPricing[]) => {
+    const texts = cells.map(c => (c.isOpen ? `$${c.price}` : '-'));
+    if (texts.every(t => t === texts[0])) return texts[0] === '-' ? '❌' : texts[0];
+    return texts.join('/');
+  };
+  const getCellClass = (cells: HourPricing[], min: number, max: number) => {
+    const open = cells.filter(c => c.isOpen);
+    if (open.length === 0) return 'text-gray-300';
+    return getHeatmapClass(true, Math.min(...open.map(c => c.price)), min, max);
   };
 
   const getPriceExtremes = (venue: any) => {
-    let prices: number[] = [];
-    const collect = (dayArr: any[]) => dayArr?.forEach(h => { if (h.isOpen && h.price > 0) prices.push(h.price); });
-    collect(venue.weekdayPricing); collect(venue.saturdayPricing || venue.weekendPricing); collect(venue.sundayPricing || venue.weekendPricing);
+    const prices: number[] = [];
+    getPricingGroups(venue).forEach(g => [g.wDay, g.sat, g.sun].forEach(arr => arr.forEach(h => { if (h.isOpen && h.price > 0) prices.push(h.price); })));
     if (prices.length === 0) return { min: 0, max: 0 };
     return { min: Math.min(...prices), max: Math.max(...prices) };
   };
@@ -464,9 +606,10 @@ export default function CalendarPage() {
 
     // 2. 統整時間
     let timeStr = '未指定';
-    if (event.hostCourtsInfo && event.hostCourtsInfo.length > 0) {
-      const minStart = Math.min(...event.hostCourtsInfo.map((c:any) => c.start));
-      const maxEnd = Math.max(...event.hostCourtsInfo.map((c:any) => c.end));
+    const eventCourts = event.hostCourtsInfo || [];
+    if (eventCourts.length > 0) {
+      const minStart = Math.min(...eventCourts.map((c:any) => c.start));
+      const maxEnd = Math.max(...eventCourts.map((c:any) => c.end));
       timeStr = `${minStart}:00 - ${maxEnd}:00`;
     }
 
@@ -480,7 +623,7 @@ export default function CalendarPage() {
 
     // 4. 地點名稱與場地 (改用 liveVenue)
     const venueName = liveVenue?.name || '未指定地點';
-    const courts = event.hostCourtsInfo?.map((c:any) => `${c.name}(${c.start}:00-${c.end}:00)`).join(', ') || '';
+    const courts = (event.hostCourtsInfo || []).map((c:any) => `${c.name}(${c.start}:00-${c.end}:00)`).join(', ');
 
     // 5. 停車備註 (改用 liveVenue)
     const parkingInfo = liveVenue?.parkingNote ? `\n🚗 停車：${liveVenue.parkingNote}` : '';
@@ -499,12 +642,22 @@ export default function CalendarPage() {
   };
 
   const getPaymentMsg = (dateStr: string, event: any) => {
-    const players = (event.players || []).map((p:any) => `${p.name}${p.count > 1 ? `(+${p.count})` : ''}`).join(', ');
+    const feeInfo = getFeeInfo(event);
+    const fmtPlayer = (p:any) => `${p.name}${p.count > 1 ? `(+${p.count})` : ''} $${feeInfo.getPlayerFee(p)}`;
+    const allPlayers: any[] = event.players || [];
+    const fullList = allPlayers.filter((p:any) => feeInfo.isFull(p));
+    const partLabels = Array.from(new Set(allPlayers.filter((p:any) => !feeInfo.isFull(p)).map((p:any) => fmtRange(feeInfo.getRange(p)))));
+    const playerLines: string[] = [];
+    if (fullList.length > 0) playerLines.push(`全程：${fullList.map(fmtPlayer).join(', ')}`);
+    partLabels.forEach(label => {
+      playerLines.push(`${label}：${allPlayers.filter((p:any) => !feeInfo.isFull(p) && fmtRange(feeInfo.getRange(p)) === label).map(fmtPlayer).join(', ')}`);
+    });
+    const players = playerLines.join('\n');
     const totalPlayers = (event.players || []).reduce((sum:number, p:any) => sum + (p.count || 1), 0);
     
     // 計算費用
     const totalPrice = event.totalPrice || 0;
-    const pricePerPerson = totalPlayers > 0 ? Math.ceil(totalPrice / totalPlayers) : 0;
+    const pricePerPerson = totalPlayers > 0 ? feeInfo.fullFee : 0;
     
     const bankInfo = event.host?.paymentInfo || '主揪尚未設定收款帳號';
     
@@ -517,7 +670,7 @@ export default function CalendarPage() {
     const appUrl = 'https://pickleball-4295.vercel.app';
 
     // 重新排版：總費用 -> 分攤人數 -> 每人應繳
-    return `💰 【場地費結算】\n📅 日期：${displayDate}\n🏟️ 總計費用：$${totalPrice}\n👥 分攤人數：${totalPlayers} 人\n💵 每人應繳：$${pricePerPerson}\n\n📝 繳費名單：${players}\n🏦 收款資訊：\n${bankInfo}\n\n🔗 系統連結：${appUrl}`;
+    return `💰 【場地費結算】\n📅 日期：${displayDate}\n🏟️ 總計費用：$${totalPrice}\n👥 分攤人數：${totalPlayers} 人\n💵 全程每人應繳：$${pricePerPerson}\n\n📝 繳費名單：\n${players}\n\n🏦 收款資訊：\n${bankInfo}\n\n🔗 系統連結：${appUrl}`;
   };
   // ------------------------------------
   return (
@@ -698,6 +851,7 @@ export default function CalendarPage() {
           venues.map(venue => {
             const isExpanded = expandedVenueId === 'ALL';
             const blocks = getSummaryBlocks(venue);
+            const pricingGroups = getPricingGroups(venue);
             const { min, max } = getPriceExtremes(venue);
 
             return (
@@ -724,7 +878,12 @@ export default function CalendarPage() {
 
                 {isExpanded && (
                   <div className="mt-4 pt-4 border-t border-gray-100 animate-in slide-in-from-top-2">
-                    <div className="rounded-xl border border-gray-200 overflow-hidden text-xs">
+                    {pricingGroups.length > 1 && (
+                      <div className="mb-2 text-[11px] sm:text-xs font-bold text-gray-600">
+                        🎾 費率對照：{pricingGroups.map(g => g.names.join('.')).join(' / ')}
+                      </div>
+                    )}
+                    <div className="rounded-xl border border-gray-200 overflow-hidden text-xs sm:text-sm">
                       <div className="flex bg-gray-50 border-b border-gray-200 text-gray-500 font-bold">
                         <div className="w-[28%] py-2 text-center border-r border-gray-200">時段</div>
                         <div className="flex-1 py-2 text-center border-r border-gray-200 text-blue-700">平日</div>
@@ -736,14 +895,14 @@ export default function CalendarPage() {
                           <div className="w-[28%] py-2.5 text-center font-bold text-gray-600 border-r border-gray-100 flex items-center justify-center">
                             {b.start}-{b.end}
                           </div>
-                          <div className={`flex-1 py-2.5 text-center border-r border-gray-100 flex items-center justify-center ${getHeatmapClass(b.wDay.isOpen, b.wDay.price, min, max)}`}>
-                            {b.wDay.isOpen ? `$${b.wDay.price}` : '❌'}
+                          <div className={`flex-1 py-2.5 px-0.5 text-center text-[11px] sm:text-sm whitespace-nowrap border-r border-gray-100 flex items-center justify-center ${getCellClass(b.wDay, min, max)}`}>
+                            {formatCell(b.wDay)}
                           </div>
-                          <div className={`flex-1 py-2.5 text-center border-r border-gray-100 flex items-center justify-center ${getHeatmapClass(b.sat.isOpen, b.sat.price, min, max)}`}>
-                            {b.sat.isOpen ? `$${b.sat.price}` : '❌'}
+                          <div className={`flex-1 py-2.5 px-0.5 text-center text-[11px] sm:text-sm whitespace-nowrap border-r border-gray-100 flex items-center justify-center ${getCellClass(b.sat, min, max)}`}>
+                            {formatCell(b.sat)}
                           </div>
-                          <div className={`flex-1 py-2.5 text-center flex items-center justify-center ${getHeatmapClass(b.sun.isOpen, b.sun.price, min, max)}`}>
-                            {b.sun.isOpen ? `$${b.sun.price}` : '❌'}
+                          <div className={`flex-1 py-2.5 px-0.5 text-center text-[11px] sm:text-sm whitespace-nowrap flex items-center justify-center ${getCellClass(b.sun, min, max)}`}>
+                            {formatCell(b.sun)}
                           </div>
                         </div>
                       ))}
@@ -826,8 +985,8 @@ export default function CalendarPage() {
                   </div>
 
                   <div className="bg-white/60 p-2 rounded-xl border border-emerald-100 space-y-1.5 mt-2">
-                    {selectedDayData.hostCourtsInfo && selectedDayData.hostCourtsInfo.length > 0 ? (
-                      selectedDayData.hostCourtsInfo.map((c: any) => (
+                    {(selectedDayData.hostCourtsInfo || []).length > 0 ? (
+                      (selectedDayData.hostCourtsInfo || []).map((c: any) => (
                         <div key={c.name} className="flex justify-between items-center text-sm px-2 py-1 bg-white rounded-lg shadow-sm border border-emerald-50">
                           <span className="font-bold text-emerald-700">🎾 {c.name}</span>
                           <span className="font-bold text-gray-700">{c.start}:00 - {c.end}:00</span>
@@ -850,7 +1009,7 @@ export default function CalendarPage() {
                     </div>
                     <div className="flex justify-between items-center mt-1">
                       <span className="text-xs text-gray-500">目前預估每人分攤</span>
-                      <span className="font-bold text-emerald-600 text-lg">${Math.ceil((selectedDayData.totalPrice || 0) / (selectedTotalPlayers || 1))}</span>
+                      <span className="font-bold text-emerald-600 text-lg">${getFeeInfo(selectedDayData).fullFee}</span>
                     </div>
                   </div>
                   <div className="text-[10px] text-gray-400 mt-2 text-center">💡 實際收費可能因人數變動，請依主揪指示付款</div>
@@ -880,7 +1039,7 @@ export default function CalendarPage() {
                   <div className="space-y-4">
                     <div>
                       <label className="block text-xs font-bold text-gray-500 mb-1.5">選擇球場</label>
-                      <select value={hostVenue} onChange={e => { setHostVenue(e.target.value); setHostCourtsInfo([]); }} className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2.5 text-sm font-medium focus:outline-none">
+                      <select value={hostVenue} onChange={e => { setHostVenue(e.target.value); setHostCourtsInfo([]); }} className="w-full text-gray-900 bg-white opacity-100 border border-gray-200 rounded-xl px-3 py-2.5 text-sm font-medium focus:outline-none">
                         {venues.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
                       </select>
                     </div>
@@ -923,11 +1082,11 @@ export default function CalendarPage() {
                           <div key={court.name} className="flex justify-between items-center bg-white p-2.5 rounded-lg border border-gray-200 shadow-sm">
                             <span className="font-bold text-sm text-gray-700">{court.name}</span>
                             <div className="flex items-center space-x-1">
-                              <select value={court.start} onChange={e => handleCourtTimeChange(court.name, 'start', Number(e.target.value))} className="bg-gray-50 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
+                              <select value={court.start} onChange={e => handleCourtTimeChange(court.name, 'start', Number(e.target.value))} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
                                 {timeOptions.map(t => <option key={`start-${t}`} value={t}>{t}:00</option>)}
                               </select>
                               <span className="text-gray-400 text-xs">-</span>
-                              <select value={court.end} onChange={e => handleCourtTimeChange(court.name, 'end', Number(e.target.value))} className="bg-gray-50 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
+                              <select value={court.end} onChange={e => handleCourtTimeChange(court.name, 'end', Number(e.target.value))} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
                                 {timeOptions.map(t => <option key={`end-${t}`} value={t} disabled={t === court.start}>{t}:00</option>)}
                               </select>
                             </div>
@@ -960,8 +1119,13 @@ export default function CalendarPage() {
                 <div className="space-y-3 mb-4">
                   {(selectedDayData.players|| []).map((user: any, idx: number) => {
                     const isHostEvent = selectedDayData.isBooked && selectedDayData.host?.id === currentUser.id;
-                    const canTogglePayment = user.id === currentUser.id || isHostEvent;
+                    const canTogglePayment = isAdmin || user.id === currentUser.id || isHostEvent;
                     const isThisUserHost = selectedDayData.isBooked && selectedDayData.host?.id === user.id;
+                    const feeInfo = getFeeInfo(selectedDayData);
+                    const playerFee = feeInfo.getPlayerFee(user);
+                    const canEditHours = selectedDayData.isBooked && (isAdmin || isHostEvent);
+                    const userRange = feeInfo.getRange(user);
+                    const userIsFull = feeInfo.isFull(user);
 
                     return (
                       <div key={idx} className={`flex items-center justify-between bg-white border p-3 rounded-xl shadow-sm ${user.hasPaid || isThisUserHost ? 'border-emerald-200 bg-emerald-50/30' : 'border-gray-100'}`}>
@@ -970,12 +1134,48 @@ export default function CalendarPage() {
                           <div className="flex flex-col">
                             <span className="font-bold text-gray-700 text-sm">{user.name} {user.id === currentUser.id && '(你)'}</span>
                             <span className="text-xs font-bold text-blue-600 mt-0.5">+{user.count || 1} 人</span>
+                            {selectedDayData.isBooked && (
+                              <span className="text-xs font-bold text-gray-600 mt-0.5">
+                                ${playerFee}{!userIsFull && ` · ${fmtRange(userRange)}`}
+                              </span>
+                            )}
                           </div>
                         </div>
+                        {canEditHours && feeInfo.hours.length > 0 && (
+                          <div className="flex items-center space-x-1">
+                            <select
+                              value={userRange.s}
+                              onChange={e => {
+                                const s = Number(e.target.value);
+                                const eNew = Math.max(userRange.e, s + 1);
+                                handleChangePlayRange(selectedDateStr, user.id, s <= feeInfo.minS && eNew >= feeInfo.maxE ? null : { start: s, end: eNew });
+                              }}
+                              className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded-lg px-1 py-1 text-xs font-bold focus:outline-none"
+                            >
+                              {feeInfo.hours.map(h => (
+                                <option key={h} value={h}>{fmtHour(h)}</option>
+                              ))}
+                            </select>
+                            <span className="text-xs text-gray-400">-</span>
+                            <select
+                              value={userRange.e}
+                              onChange={e => {
+                                const en = Number(e.target.value);
+                                handleChangePlayRange(selectedDateStr, user.id, userRange.s <= feeInfo.minS && en >= feeInfo.maxE ? null : { start: userRange.s, end: en });
+                              }}
+                              className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded-lg px-1 py-1 text-xs font-bold focus:outline-none"
+                            >
+                              {feeInfo.hours.map(h => h + 1).filter(h => h > userRange.s).map(h => (
+                                <option key={h} value={h}>{fmtHour(h)}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                         
-                        {selectedDayData.isBooked && (
                         <>
-                          {isThisUserHost ? (
+                          {selectedDayData.isBooked && (
+                          <>
+                          {isThisUserHost && !isAdmin ? (
                             <span className="px-3 py-1.5 rounded-lg text-xs font-bold text-orange-500 bg-orange-50 border border-orange-100 shadow-sm">👑 主揪本人</span>
                           ) : (
                             <button 
@@ -990,9 +1190,11 @@ export default function CalendarPage() {
                               {user.hasPaid ? '✅ 已付清' : '❌ 未付款'}
                             </button>
                           )}
+                          </>
+                          )}
 
                           {/* ✨ 加上這段：管理員踢人按鈕 (放在付款按鈕旁邊) */}
-                          {isAdmin && user.id !== currentUser.id && (
+                          {isAdmin && (
                             <button 
                               onClick={() => handleAdminRemovePlayer(selectedDateStr, user)} 
                               className="ml-2 px-3 py-1.5 rounded-lg text-[10px] font-bold bg-red-50 text-red-600 border border-red-200 active:scale-95 transition-transform shadow-sm hover:bg-red-100"
@@ -1001,7 +1203,6 @@ export default function CalendarPage() {
                             </button>
                           )}
                         </>
-                      )}
                       </div>
                     );
                   })}
@@ -1048,15 +1249,20 @@ export default function CalendarPage() {
                       <select
                         value={adminSignupTarget}
                         onChange={e => setAdminSignupTarget(e.target.value)}
-                        className="flex-1 bg-white border border-red-200 rounded-xl px-3 py-2 text-sm font-bold focus:outline-none text-gray-700"
+                        className="flex-1 text-gray-900 bg-white opacity-100 border border-red-200 rounded-xl px-3 py-2 text-sm font-bold focus:outline-none"
                       >
                         <option value="">選擇成員...</option>
                         {allUsers.map(u => (
                           <option key={u.id} value={u.id}>{u.avatar} {u.name}</option>
                         ))}
                       </select>
+                      <div className="flex items-center rounded-xl border border-red-200 bg-white px-2">
+                        <button type="button" onClick={() => setAdminSignupCount(count => Math.max(1, count - 1))} className="px-2 py-1 font-bold text-gray-600" aria-label="減少代報名人數">−</button>
+                        <span className="min-w-8 text-center text-sm font-bold text-gray-800">{adminSignupCount}</span>
+                        <button type="button" onClick={() => setAdminSignupCount(count => count + 1)} className="px-2 py-1 font-bold text-gray-600" aria-label="增加代報名人數">＋</button>
+                      </div>
                       <button
-                        onClick={() => adminSignupTarget && handleAdminSignup(adminSignupTarget, 1)}
+                        onClick={() => adminSignupTarget && handleAdminSignup(adminSignupTarget, adminSignupCount)}
                         disabled={!adminSignupTarget}
                         className="px-4 py-2 bg-red-500 text-white font-bold rounded-xl text-sm active:scale-95 transition-transform disabled:opacity-40 disabled:cursor-not-allowed"
                       >
@@ -1204,7 +1410,7 @@ export default function CalendarPage() {
                                   📋 複製催款
                                 </button>
                               </div>
-                              <span className="text-[10px] bg-white px-2 py-0.5 rounded border shadow-sm">每人分攤 ${ledger.pricePerPerson}</span>
+                              <span className="text-[10px] bg-white px-2 py-0.5 rounded border shadow-sm">全程每人 ${ledger.pricePerPerson}</span>
                             </div>
                             
                             <div className="space-y-2">
@@ -1213,11 +1419,11 @@ export default function CalendarPage() {
                                   <div className="flex items-center space-x-2">
                                     <span>{p.avatar}</span>
                                     <span className={`font-medium ${p.hasPaid ? 'text-gray-400 line-through' : 'text-gray-700'}`}>
-                                      {p.name} <span className="text-xs">(+{p.count})</span>
+                                      {p.name} <span className="text-xs">(+{p.count}){!ledger.feeInfo.isFull(p) && ` ${fmtRange(ledger.feeInfo.getRange(p))}`}</span>
                                     </span>
                                   </div>
                                   <div className="flex items-center space-x-3">
-                                    <span className={`font-bold ${p.hasPaid ? 'text-gray-400' : 'text-red-500'}`}>${(p.count || 1) * ledger.pricePerPerson}</span>
+                                    <span className={`font-bold ${p.hasPaid ? 'text-gray-400' : 'text-red-500'}`}>${ledger.feeInfo.getPlayerFee(p)}</span>
                                     <button
                                       onClick={() => handleTogglePayment(ledger.date, p.id, p.hasPaid)}
                                       className={`px-3 py-1 rounded text-xs font-bold active:scale-95 transition-all ${
