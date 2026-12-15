@@ -12,21 +12,28 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 本專案為 Next.js (App Router) + Firebase Firestore + Tailwind CSS 開發的 Pickleball 揪團系統（部署於 Vercel）。修改或新增功能時，請嚴格遵守以下規範：
 
+## 0. 名詞定義
+* **球場** = 球場名稱（`venue`）；**場地** = 球場內的 1、2、3…（`court`）。UI 文字與變數命名都照此為準。
+
 ## 1. 核心檔案與資料庫結構
 * **主要檔案**：
   * `app/calendar/page.tsx`：主揪開團、球友報名、管理員代管、日曆檢視、價目表總覽、提醒訊息複製。
   * `app/admin/page.tsx`：場地管理（新增/編輯/刪除場地與 24 小時費率群組）。
 * **Firestore Collections**：
+  * `users`：管理員以欄位 `isAdmin: true` 判斷（目前為星花與威廷，需在 Firestore 手動設定），不再依頭像判斷。
   * `venues`：
     * 備註拆分為 `parkingNote`（停車備註）與 `bookingNote`（一般預約備註），不再使用舊的單一 `note` 欄位。
     * 預設費率保留球場層級的 `weekdayPricing`、`saturdayPricing`、`sundayPricing`。
     * 場地獨立費率使用可選欄位 `courtPricing`（以場地名稱為 key，存放該場地的平日、週六、週日 24 小時費率）；未設專屬費率時自動退回使用球場預設費率，向下相容舊資料。
   * `events`：
-    * Document ID 為日期字串（`YYYY-MM-DD`）。
+    * Document ID 為日期字串（`YYYY-MM-DD`），一天只有一場；同一天已有包場就不能開臨打團，反之亦然（`handleBecomeHost` 會擋下並提示）。
+    * `eventType?: 'rental' | 'dropIn'`：沒有此欄位（或為 null）的舊資料一律視為包場（`getEventType(event)`）。
+    * 臨打團欄位：`dropInPrice?: number`（每人單價）、`dropInStart?: string`、`dropInEnd?: string`（`"HH:mm"`，30 分鐘間隔；新資料結束午夜存 `"24:00"`，舊／其他寫法 `"00:00"` 顯示時也視為 24:00）。臨打團不寫 `hostCourtsInfo`（為 `[]`）、`timeInfo`、`hourCosts`，`totalPrice` 為 0，仍寫入 `venue` 快照（球場不是臨打團專屬）。
     * 包含 `players`、`hostCourtsInfo`、`venue`、`hostNote`（本團專屬備註，如教練課）、`totalPrice`、`hourCosts` 等欄位。
     * `hourCosts?: Record<number, number>`：開團／編輯開團時寫入的「逐小時總場地費」快照（key 為正規化小時，跨夜時可 ≥ 24，例如 22 點場 → 22、23，凌晨 0 點 → 24）。舊資料可能沒有此欄位。
     * `players` 陣列中的每位球友可包含 `playRange?: { start: number; end: number } | null`（整點小時，`end` 為不含的結束時間，跨夜時 `end` 可 ≥ 24；`null` 或 `undefined` 代表打全程）。
     * `playHours?: number | null` 為舊欄位，僅供向下相容：無 `playRange` 時視為「從最早租場時間起算 N 小時」；寫入新 `playRange` 時會將 `playHours` 設為 `null`。
+    * 結束時間 24 的存法：新資料的場地 `end` 直接存 `24`（午夜），舊資料的 `end: 0` 仍可用，兩種並存；所有計算一律先經 `normCourtRange`。timeInfo 為所有場地的最早開始／最晚結束（跨夜時 end 為隔天小時數）。
 
 ## 2. 防呆鐵則（避免 Runtime TypeError 與當機）
 本系統允許「主揪先開場地，尚無人報名」，且舊資料可能缺少新欄位：
@@ -39,12 +46,12 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   * 不可在元件主體直接呼叫 `setState`，事件綁定必須使用箭頭函式 `() => setState(...)`。
 
 ## 3. 業務邏輯與 UI/UX 規格
-* **管理員（Admin）代管權限**：只要登入者具備管理員權限，即便不是該場次的主揪（`host`），仍可執行代報名（含選擇報名人數 `count`）、代取消任何球友報名、代切換任何球友的付款狀態（`hasPaid`）以及調整球友打球時段（`playRange`）。主揪（該場次 `host`）同樣可調整球友打球時段；一般球友看不到時段選單。
+* **管理員（Admin）代管權限**：管理員判斷為 `currentFullUser.isAdmin === true`（星花與威廷權限完全相同，含 ⚙️ 後台入口）。只要登入者具備管理員權限，即便不是該場次的主揪（`host`），仍可執行代報名（含選擇報名人數 `count`）、代取消任何球友報名、代切換任何球友的付款狀態（`hasPaid`）以及調整球友打球時段（`playRange`）。主揪（該場次 `host`）同樣可調整球友打球時段；一般球友看不到時段選單。
 * **後台場地與費率設定（`app/admin/page.tsx`）**：
   * 採用「場地名稱＋24 小時費率」綁定的群組卡片（`pricingGroups`），可透過「＋」按鈕新增多組不同價格的場地。
   * 儲存時自動合併場地至 `courts`、第 1 組寫入預設費率、各場地對應寫入 `courtPricing`；載入編輯時自動還原分組。
 * **開團計價與支援跨夜訂場（`app/calendar/page.tsx`）**：
-  * 結束時間的 `<select>` 僅禁止選擇 `t === court.start`，允許跨夜時段（如 22:00 - 00:00）。
+  * 開始時間 `<select>` 為 0~23；結束時間 `<select>` 為 1~24（24 排最後），僅禁止選擇 `t === court.start`，允許比開始小的數字代表跨夜（如 22 到 2）。開始 = 結束時自動把結束設為開始 + 1（開始 23 → 24）。
   * 開團總金額（`hostPrice`）須逐一計算 `hostCourtsInfo` 各場地費用再加總（優先讀取 `courtPricing[courtName]`，無則退回球場預設費率）。
   * 逐小時場地費由共用函式 `computeHourCosts(venue, dateStr, courts)` 計算（開團試算與寫入 `hourCosts` 皆使用它，不要另寫一份）；場地時段以 `normCourtRange` 正規化（結束 ≤ 開始視為隔天，+24）。
 * **球友個人費用（逐小時分攤，`getFeeInfo`）**：
@@ -53,8 +60,14 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   * 該小時場地費優先讀 `event.hourCosts`；舊資料無此欄位時，依各小時同時租用的場地數量比例拆分 `totalPrice`。
   * 若某小時沒有任何人打（例如主揪縮短自己的時段），該小時費用平均分給所有人，避免除以 0。
   * 「全程每人」顯示值為 `fullFee`；所有結算／收款統計（已收、尚缺、核銷金額、催款訊息）必須使用 `getFeeInfo(event).getPlayerFee(p)`，不可再用單一均分金額。
+* **時間顯示（24 取代 0）**：只改顯示不改計算。`fmtHour`：開始為 0 顯示 0，其餘 24 的倍數顯示 24（`h === 0 ? 0 : (h % 24 === 0 ? 24 : h % 24)`）。場地時段顯示、月曆格、提醒訊息整體時間一律走 `normCourtRange`／`getOverallRange`，不可直接用原始 `start`/`end` 取 min/max；判斷時間是否存在用 `!= null`，不可用 `||` 或 truthy（會把 0 誤判）。
+* **臨打團（`eventType === 'dropIn'`）**：
+  * 入口：開團選完球場後，場地選項多一個「🏓 臨打團」，開團時手填每人單價與 30 分鐘間隔的開始／結束時間（`<select>` 需 iOS 樣式）。
+  * 球友自行付款給場館、不對帳：`getFeeInfo`、已收／尚缺、核銷、`getPaymentMsg`（討債鈕）、`hostPrice`／`computeHourCosts`、付款切換、`$金額`、時段選單、主揪收款資訊一律不顯示／不計算；個人儀表板的對帳單只列包場。名單只顯示人數；管理員／主揪代報名、代取消仍有效。
+  * `getReminderMsg`：時間用臨打團開始／結束，地點行寫「臨打團」（不寫場地號碼），並多一行 `💵 每人 $XXX（現場自付）`，本團備註之後固定加一行 `📝 備註：臨打團請自行點連結報名`（置於地點行之後、停車備註之前）。
+* **月曆顏色與框線**：🔵 藍點＝有報名但尚無球場；🟠 橘＝已開團、使用者未報名（包場與臨打團皆是）；🟢 綠＝有報名且已開團。包場為實線框（報名＋成團時 `ring-emerald`）；臨打團為虛線框（綠＝已報名、橘＝未報名）。圖例含「虛線＝臨打團」，詳情面板標示「🏓 臨打團」。
 * **球友時段 UI**：
-  * 已報名名單中，只有該場次主揪與管理員可見「開始 － 結束」兩個 `<select>`（須加 iOS 樣式），選項僅限有租場的整點；時間以純數字顯示（`19`、`20`，不加 `:00`，跨夜結束顯示 `0`）。
+  * 已報名名單中，只有該場次主揪與管理員可見「開始 － 結束」兩個 `<select>`（須加 iOS 樣式），選項僅限有租場的整點；時間以純數字顯示（`19`、`20`，不加 `:00`，跨夜結束顯示 `24`）。
   * 選回全程範圍時存為 `playRange: null`；名單旁顯示 `$金額`，非全程再加 ` · 20-21`。
   * 球友自己調整報名人數（`handleSignup`）時，必須保留原有的 `hasPaid`、`playHours`、`playRange`。
 * **催款訊息格式（`getPaymentMsg`）**：「繳費名單」依時段分組，第一組為 `全程：…`，其後依時段 `20-21：…`；每位球友格式為 `姓名(+人數) $金額`；總覽列為「全程每人應繳」。

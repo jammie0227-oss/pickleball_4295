@@ -89,8 +89,40 @@ const computeHourCosts = (venue: any, dateStr: string, courts: any[]): Record<nu
   return result;
 };
 
-const fmtHour = (h: number) => `${h % 24}`;
+// 顯示用：開始為 0 仍顯示 0，其餘 24 的倍數顯示 24（只改顯示，不影響計算）
+const fmtHour = (h: number) => `${h === 0 ? 0 : (h % 24 === 0 ? 24 : h % 24)}`;
 const fmtRange = (r: { s: number; e: number }) => `${fmtHour(r.s)}-${fmtHour(r.e)}`;
+
+// 整場（所有場地）的正規化時段；沒有 hostCourtsInfo 時退回舊的 timeInfo
+const getOverallRange = (event: any): { s: number; e: number } | null => {
+  const courts = Array.isArray(event?.hostCourtsInfo) ? event.hostCourtsInfo : [];
+  const ranges = courts.map(normCourtRange).filter(Boolean) as { s: number; e: number }[];
+  if (ranges.length > 0) {
+    return { s: Math.min(...ranges.map(r => r.s)), e: Math.max(...ranges.map(r => r.e)) };
+  }
+  const t = event?.timeInfo;
+  if (t && t.start != null && t.end != null) return normCourtRange(t);
+  return null;
+};
+
+// 活動類型：沒有 eventType 的舊資料一律視為包場
+type EventType = 'rental' | 'dropIn';
+const getEventType = (event: any): EventType => (event?.eventType === 'dropIn' ? 'dropIn' : 'rental');
+
+// 臨打團時間（"HH:mm"，30 分鐘間隔）
+const HALF_HOUR_OPTIONS: string[] = Array.from({ length: 48 }, (_, i) => `${String(Math.floor(i / 2)).padStart(2, '0')}:${i % 2 ? '30' : '00'}`);
+const DROPIN_START_OPTIONS: string[] = HALF_HOUR_OPTIONS;
+const DROPIN_END_OPTIONS: string[] = [...HALF_HOUR_OPTIONS.slice(1), '24:00'];
+// 顯示用：結束 00:00 / 24:00 顯示成 24:00，開始 00:00 顯示 0:00
+const fmtClock = (t: unknown, isEnd = false): string => {
+  if (typeof t !== 'string') return '';
+  const [h, m] = t.split(':');
+  const hh = Number(h);
+  if (!Number.isFinite(hh) || m === undefined) return t;
+  if (isEnd && hh % 24 === 0 && m === '00') return '24:00';
+  return `${hh}:${m}`;
+};
+const fmtClockCompact = (t: unknown, isEnd = false) => fmtClock(t, isEnd).replace(/:00$/, '');
 
 // 依每位球友實際打球時段，逐小時分攤場地費
 const getFeeInfo = (event: any) => {
@@ -245,6 +277,10 @@ export default function CalendarPage() {
   const [hostCourtsInfo, setHostCourtsInfo] = useState<{name: string, start: number, end: number}[]>([]);
   const [hostNote, setHostNote] = useState(''); // ✨ 每日揪團的專屬備註
   const [hostPrice, setHostPrice] = useState(0);
+  const [hostMode, setHostMode] = useState<EventType>('rental');
+  const [dropInPriceInput, setDropInPriceInput] = useState('');
+  const [dropInStart, setDropInStart] = useState('19:00');
+  const [dropInEnd, setDropInEnd] = useState('21:00');
 
   const getCalendarGrid = () => {
     const firstDay = new Date(viewYear, viewMonth, 1);
@@ -313,10 +349,14 @@ export default function CalendarPage() {
 
   const currentFullUser = allUsers.find(u => u.id === currentUser.id) || currentUser;
 
-  // ✨ 新增：判斷當前使用者是不是最高管理員 (只要頭像是 ⭐️ 就是老大)
-  const isAdmin = currentFullUser?.avatar === '🌟';
+  // 管理員：users 文件上 isAdmin === true（星花、威廷），不再依頭像判斷
+  const isAdmin = currentFullUser?.isAdmin === true;
 
   const selectedDayData = selectedDateStr ? (monthData[selectedDateStr] || { players: [] }) : { players: [] };
+  const selectedEventType = getEventType(selectedDayData);
+  const isDropInSelected = Boolean(selectedDayData.isBooked) && selectedEventType === 'dropIn';
+  // 同一天只能有一種類型：已有開團時，另一種類型不可選
+  const existingEventType: EventType | null = selectedDayData.isBooked ? selectedEventType : null;
   const hasSignedUpSelected = (selectedDayData.players || []).some((user: any) => user.id === currentUser.id);
   const isPastSelected = selectedDateStr ? new Date(selectedDateStr) < todayObj : false;
   const selectedTotalPlayers = (selectedDayData.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0);
@@ -325,7 +365,8 @@ export default function CalendarPage() {
   
   const selectedDateObj = selectedDateStr ? new Date(selectedDateStr) : new Date();
   const weekDays = ['日', '一', '二', '三', '四', '五', '六'];
-  const timeOptions = Array.from({length: 24}, (_, i) => i);
+  const timeOptions = Array.from({length: 24}, (_, i) => i); // 開始時間：0~23
+  const endTimeOptions = Array.from({length: 24}, (_, i) => i + 1); // 結束時間：1~24（24 排最後）
 
   const handleSignup = async (count: number) => {
     if (!selectedDateStr) return;
@@ -381,9 +422,9 @@ export default function CalendarPage() {
     setHostCourtsInfo(prev => prev.map(c => {
       if (c.name === courtName) {
         const newCourt = { ...c, [field]: value };
-        // 💡 如果他不小心把開始跟結束選成同一個時間，自動幫他往後延 1 小時
+        // 💡 如果他不小心把開始跟結束選成同一個時間，自動幫他往後延 1 小時（開始 23 時結束為 24）
         if (newCourt.start === newCourt.end) {
-          newCourt.end = (newCourt.start + 1) % 24;
+          newCourt.end = newCourt.start + 1;
         }
         return newCourt;
       }
@@ -393,29 +434,93 @@ export default function CalendarPage() {
 
   const handleBecomeHost = async () => {
     if (!selectedDateStr) return;
-    if (hostCourtsInfo.length === 0) return alert('請至少選擇一個場地！');
     const docRef = doc(db, 'events', selectedDateStr);
     const selectedVenueData = venues.find(v => v.id === hostVenue);
-    const minStart = hostCourtsInfo[0].start;
-    const maxEnd = hostCourtsInfo[0].end;
+    const noteValue = typeof hostNote === 'string' ? hostNote.trim() : '';
 
-    await setDoc(docRef, { 
-      isBooked: true, 
-      host: currentFullUser, 
-      timeInfo: { start: minStart, end: maxEnd, hours: maxEnd - minStart },
+    // 一天只有一場：已有另一種類型就不能再開
+    const existing = monthData[selectedDateStr];
+    if (existing?.isBooked && getEventType(existing) !== hostMode) {
+      return alert(getEventType(existing) === 'rental'
+        ? '這天已經有包場，不能再開臨打團！請先取消原本的訂場。'
+        : '這天已經有臨打團，不能再開包場！請先取消原本的訂場。');
+    }
+
+    if (hostMode === 'dropIn') {
+      if (!selectedVenueData) return alert('請先選擇球場！');
+      const price = Number(dropInPriceInput);
+      if (dropInPriceInput.trim() === '' || !Number.isFinite(price) || price < 0) return alert('請輸入每人單價！');
+      if (dropInStart === dropInEnd) return alert('開始與結束時間不能相同！');
+      await setDoc(docRef, {
+        isBooked: true,
+        eventType: 'dropIn',
+        host: currentFullUser,
+        dropInPrice: Math.round(price),
+        dropInStart,
+        dropInEnd,
+        timeInfo: null,
+        hostCourtsInfo: [],
+        totalPrice: 0,
+        hourCosts: null,
+        venue: selectedVenueData,
+        hostNote: noteValue
+      }, { merge: true });
+      setIsSettingHost(false);
+      return;
+    }
+
+    if (hostCourtsInfo.length === 0) return alert('請至少選擇一個場地！');
+    if (!selectedVenueData) return alert('請先選擇球場！');
+    const overall = getOverallRange({ hostCourtsInfo });
+    const minStart = overall ? overall.s : hostCourtsInfo[0].start;
+    const maxEndNorm = overall ? overall.e : hostCourtsInfo[0].end;
+    // timeInfo.end 跨夜時存為隔天的小時數（22-26 → 22-2）；剛好到午夜存 24
+    const maxEnd = maxEndNorm > 24 ? maxEndNorm - 24 : maxEndNorm;
+
+    await setDoc(docRef, {
+      isBooked: true,
+      eventType: 'rental',
+      host: currentFullUser,
+      timeInfo: { start: minStart, end: maxEnd, hours: maxEndNorm - minStart },
       hostCourtsInfo: hostCourtsInfo,
       totalPrice: hostPrice,
       hourCosts: computeHourCosts(selectedVenueData, selectedDateStr, hostCourtsInfo),
+      dropInPrice: null,
+      dropInStart: null,
+      dropInEnd: null,
       venue: selectedVenueData,
-      hostNote: typeof hostNote === 'string' ? hostNote.trim() : ''
+      hostNote: noteValue
     }, { merge: true });
     setIsSettingHost(false);
   };
 
+  // 開新團：重設表單（預設包場），並確保有選到球場
+  const openNewHost = () => {
+    setHostMode('rental');
+    setDropInPriceInput('');
+    setDropInStart('19:00');
+    setDropInEnd('21:00');
+    setHostCourtsInfo([]);
+    setHostVenue(hostVenue || venues[0]?.id || '');
+    setIsSettingHost(true);
+  };
+
   const openEditHost = () => {
     setHostVenue(selectedDayData.venue?.id || venues[0]?.id || '');
-    if (selectedDayData.hostCourtsInfo) setHostCourtsInfo(selectedDayData.hostCourtsInfo);
-    else setHostCourtsInfo((selectedDayData.selectedCourts || []).map((c: string) => ({ name: c, start: selectedDayData.timeInfo?.start || 14, end: selectedDayData.timeInfo?.end || 16 })));
+    if (getEventType(selectedDayData) === 'dropIn') {
+      setHostMode('dropIn');
+      setHostCourtsInfo([]);
+      setDropInPriceInput(selectedDayData.dropInPrice != null ? String(selectedDayData.dropInPrice) : '');
+      setDropInStart(typeof selectedDayData.dropInStart === 'string' ? selectedDayData.dropInStart : '19:00');
+      setDropInEnd(typeof selectedDayData.dropInEnd === 'string' ? selectedDayData.dropInEnd : '21:00');
+      setIsSettingHost(true);
+      return;
+    }
+    setHostMode('rental');
+    // 舊資料結束時間為 0 時改成 24，才對得上 1~24 的結束時間下拉
+    const fixEnd = (n: number) => (n === 0 ? 24 : n);
+    if (Array.isArray(selectedDayData.hostCourtsInfo)) setHostCourtsInfo(selectedDayData.hostCourtsInfo.map((c: any) => ({ ...c, end: fixEnd(Number(c.end)) })));
+    else setHostCourtsInfo((selectedDayData.selectedCourts || []).map((c: string) => ({ name: c, start: selectedDayData.timeInfo?.start ?? 14, end: fixEnd(Number(selectedDayData.timeInfo?.end ?? 16)) })));
     setIsSettingHost(true);
   };
 
@@ -423,7 +528,7 @@ export default function CalendarPage() {
     if (!selectedDateStr) return;
     if (!confirm('確定要取消訂場嗎？系統將恢復為「揪團中」狀態。')) return;
     const docRef = doc(db, 'events', selectedDateStr);
-    await setDoc(docRef, { isBooked: false, host: null, timeInfo: null, hostCourtsInfo: [], totalPrice: 0, venue: null }, { merge: true });
+    await setDoc(docRef, { isBooked: false, host: null, timeInfo: null, hostCourtsInfo: [], totalPrice: 0, venue: null, eventType: null, dropInPrice: null, dropInStart: null, dropInEnd: null }, { merge: true });
     setIsSettingHost(false);
   };
 
@@ -497,7 +602,7 @@ export default function CalendarPage() {
   const availableAvatars = ANIMAL_OPTIONS.filter(a => !usedAvatars.includes(a));
 
   const myHostedDates = Object.keys(monthData)
-    .filter(date => monthData[date].isBooked && monthData[date].host?.id === currentUser.id)
+    .filter(date => monthData[date].isBooked && getEventType(monthData[date]) === 'rental' && monthData[date].host?.id === currentUser.id)
     .sort((a, b) => new Date(a).getTime() - new Date(b).getTime());
 
   const ongoingLedgers: any[] = [];
@@ -605,12 +710,16 @@ export default function CalendarPage() {
     const displayDate = `${dateStr} (${dayNames[dateObj.getDay()]})`;
 
     // 2. 統整時間
+    const isDropIn = getEventType(event) === 'dropIn';
     let timeStr = '未指定';
-    const eventCourts = event.hostCourtsInfo || [];
-    if (eventCourts.length > 0) {
-      const minStart = Math.min(...eventCourts.map((c:any) => c.start));
-      const maxEnd = Math.max(...eventCourts.map((c:any) => c.end));
-      timeStr = `${minStart}:00 - ${maxEnd}:00`;
+    if (isDropIn) {
+      if (typeof event.dropInStart === 'string' && typeof event.dropInEnd === 'string') {
+        timeStr = `${fmtClock(event.dropInStart)} - ${fmtClock(event.dropInEnd, true)}`;
+      }
+    } else {
+      // 用 normCourtRange 正規化後再取最早開始／最晚結束（避免跨夜場地被漏算）
+      const overall = getOverallRange({ hostCourtsInfo: event.hostCourtsInfo });
+      if (overall) timeStr = `${fmtHour(overall.s)}:00 - ${fmtHour(overall.e)}:00`;
     }
 
     // 3. 名單
@@ -623,13 +732,20 @@ export default function CalendarPage() {
 
     // 4. 地點名稱與場地 (改用 liveVenue)
     const venueName = liveVenue?.name || '未指定地點';
-    const courts = (event.hostCourtsInfo || []).map((c:any) => `${c.name}(${c.start}:00-${c.end}:00)`).join(', ');
+    const courts = isDropIn
+      ? '臨打團'
+      : (event.hostCourtsInfo || []).map((c:any) => {
+          const r = normCourtRange(c);
+          return r ? `${c.name}(${fmtHour(r.s)}:00-${fmtHour(r.e)}:00)` : `${c.name}`;
+        }).join(', ');
+    const dropInPriceLine = isDropIn && event.dropInPrice != null ? `\n💵 每人 $${Number(event.dropInPrice) || 0}（現場自付）` : '';
 
     // 5. 停車備註 (改用 liveVenue)
     const parkingInfo = liveVenue?.parkingNote ? `\n🚗 停車：${liveVenue.parkingNote}` : '';
 
     // 6. 主揪備註 (你剛剛漏掉的教練課/新手友善備註，補在這裡)
     const hostNoteStr = event.hostNote ? `\n📝 備註：${event.hostNote}` : '';
+    const dropInNoteStr = isDropIn ? '\n📝 備註：臨打團請自行點連結報名' : '';
 
     // 7. 系統與地圖連結
     const appUrl = 'https://pickleball-4295.vercel.app/calendar'; 
@@ -638,7 +754,7 @@ export default function CalendarPage() {
       : '無地圖連結';
 
     // ✨ 最終輸出：地點、場地、停車、主揪備註一次到位
-    return `📢 【打球提醒】\n📅 日期：${displayDate} ${timeStr}\n👥 名單：${playersInfo}\n📍 地點：${venueName} 🎾 ${courts}${parkingInfo}${hostNoteStr}\n\n🗺️ 地圖導航：${mapLink}\n🔗 系統連結：${appUrl}`;
+    return `📢 【打球提醒】\n📅 日期：${displayDate} ${timeStr}\n👥 名單：${playersInfo}\n📍 地點：${venueName} ${isDropIn ? '🏓' : '🎾'} ${courts}${dropInPriceLine}${parkingInfo}${hostNoteStr}${dropInNoteStr}\n\n🗺️ 地圖導航：${mapLink}\n🔗 系統連結：${appUrl}`;
   };
 
   const getPaymentMsg = (dateStr: string, event: any) => {
@@ -716,6 +832,8 @@ export default function CalendarPage() {
             const totalPlayers = dayData.players?.reduce((sum: number, p: any) => sum + (p.count || 1), 0) || 0;
             const hasSignedUp = dayData.players?.some((p: any) => p.id === currentUser.id);
             const isBooked = dayData.isBooked || false;
+            const isDropInDay = isBooked && getEventType(dayData) === 'dropIn';
+            const dayRange = isBooked && !isDropInDay ? getOverallRange(dayData) : null;
             const isMultiSelected = multiSelectedDates.includes(dateStr);
 
             return (
@@ -744,8 +862,9 @@ export default function CalendarPage() {
                   ${hasSignedUp && !isMultiSelectMode ? 'bg-blue-50/50' : ''}
                   ${isPast ? 'opacity-60 grayscale' : ''}
                   ${isMultiSelectMode && isMultiSelected ? 'bg-blue-100 border-2 border-blue-500 shadow-inner' : ''}
-                  ${!isMultiSelectMode && hasSignedUp && isBooked ? 'ring-2 ring-emerald-400' : ''}
-                  ${!isMultiSelectMode && !(hasSignedUp && isBooked) ? 'border-2 border-transparent' : ''}
+                  ${!isMultiSelectMode && hasSignedUp && isBooked && !isDropInDay ? 'ring-2 ring-emerald-400' : ''}
+                  ${!isMultiSelectMode && !(hasSignedUp && isBooked) && !isDropInDay ? 'border-2 border-transparent' : ''}
+                  ${!isMultiSelectMode && isDropInDay ? `border-2 border-dashed ${hasSignedUp ? 'border-emerald-400' : 'border-orange-400'}` : ''}
                 `}
               >
                 {/* ✨ 多選模式的打勾符號 */}
@@ -766,10 +885,20 @@ export default function CalendarPage() {
                 
                 {/* 2. 全新排版：時間(大) ➔ 場地(中) ➔ 人數(小) (保留你原本的設定) */}
                 <div className="flex flex-col items-center justify-center w-full space-y-1">
-                  {isBooked && dayData.timeInfo?.start && (
+                  {isDropInDay && typeof dayData.dropInStart === 'string' && typeof dayData.dropInEnd === 'string' && (
+                    <>
+                      <span className="text-[10px] text-blue-700 font-extrabold tracking-tighter leading-none">
+                        {fmtClockCompact(dayData.dropInStart)}-{fmtClockCompact(dayData.dropInEnd, true)}
+                      </span>
+                      <span className="text-[10px] text-emerald-700 font-bold whitespace-nowrap overflow-hidden leading-none">
+                        {dayData.venue?.name?.substring(0, 3)}
+                      </span>
+                    </>
+                  )}
+                  {dayRange && (
                     <>
                       <span className="text-xs text-blue-700 font-extrabold tracking-tighter leading-none">
-                        {dayData.timeInfo.start}-{dayData.timeInfo.end}
+                        {fmtRange(dayRange)}
                       </span>
                       <span className="text-[10px] text-emerald-700 font-bold whitespace-nowrap overflow-hidden leading-none">
                         {dayData.venue?.name?.substring(0, 3)}
@@ -800,10 +929,11 @@ export default function CalendarPage() {
       <div className="w-full max-w-md mt-5 px-2">
         {!isMultiSelectMode ? (
           <div className="flex items-center justify-between">
-            <div className="flex space-x-3 text-[10px] text-gray-500 font-medium">
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-gray-500 font-medium">
               <span className="flex items-center"><div className="w-2 h-2 bg-blue-500 rounded-full mr-1"></div> 已報名</span>
               <span className="flex items-center"><div className="w-2 h-2 bg-orange-400 rounded-full mr-1"></div> 已成團</span>
               <span className="flex items-center"><div className="w-2 h-2 bg-emerald-500 rounded-full mr-1"></div> 報名＋成團</span>
+              <span className="flex items-center"><div className="w-3 h-2 border border-dashed border-gray-500 rounded-sm mr-1"></div> 虛線＝臨打團</span>
             </div>
             <button 
               onClick={() => setIsMultiSelectMode(true)} 
@@ -950,15 +1080,21 @@ export default function CalendarPage() {
                   ) : null}
                 </div>
 
+                {isDropInSelected && (
+                  <span className="shrink-0 inline-flex items-center px-2.5 py-1 bg-white text-orange-700 border border-dashed border-orange-400 text-[11px] font-bold rounded-full">🏓 臨打團</span>
+                )}
+
                 {/* 將複製按鈕移到這裡，與日期、狀態同排 */}
                 {selectedDayData.isBooked && !isSettingHost && (
                   <div className="flex space-x-1.5 ml-auto">
                     <button onClick={() => handleCopyText(getReminderMsg(selectedDateStr, selectedDayData))} className="bg-white border border-emerald-300 text-emerald-700 text-[10px] font-bold px-2 py-1.5 rounded-lg active:scale-95 transition-transform shadow-sm flex items-center">
                       <span className="mr-1">⏰</span> 提醒
                     </button>
-                    <button onClick={() => handleCopyText(getPaymentMsg(selectedDateStr, selectedDayData))} className="bg-white border border-emerald-300 text-emerald-700 text-[10px] font-bold px-2 py-1.5 rounded-lg active:scale-95 transition-transform shadow-sm flex items-center">
-                      <span className="mr-1">💰</span> 討債
-                    </button>
+                    {!isDropInSelected && (
+                      <button onClick={() => handleCopyText(getPaymentMsg(selectedDateStr, selectedDayData))} className="bg-white border border-emerald-300 text-emerald-700 text-[10px] font-bold px-2 py-1.5 rounded-lg active:scale-95 transition-transform shadow-sm flex items-center">
+                        <span className="mr-1">💰</span> 討債
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -985,13 +1121,21 @@ export default function CalendarPage() {
                   </div>
 
                   <div className="bg-white/60 p-2 rounded-xl border border-emerald-100 space-y-1.5 mt-2">
-                    {(selectedDayData.hostCourtsInfo || []).length > 0 ? (
-                      (selectedDayData.hostCourtsInfo || []).map((c: any) => (
-                        <div key={c.name} className="flex justify-between items-center text-sm px-2 py-1 bg-white rounded-lg shadow-sm border border-emerald-50">
-                          <span className="font-bold text-emerald-700">🎾 {c.name}</span>
-                          <span className="font-bold text-gray-700">{c.start}:00 - {c.end}:00</span>
-                        </div>
-                      ))
+                    {isDropInSelected ? (
+                      <div className="flex justify-between items-center text-sm px-2 py-1 bg-white rounded-lg shadow-sm border border-dashed border-orange-300">
+                        <span className="font-bold text-orange-700">🏓 臨打團</span>
+                        <span className="font-bold text-gray-700">{fmtClock(selectedDayData.dropInStart)} - {fmtClock(selectedDayData.dropInEnd, true)}</span>
+                      </div>
+                    ) : (selectedDayData.hostCourtsInfo || []).length > 0 ? (
+                      (selectedDayData.hostCourtsInfo || []).map((c: any) => {
+                        const cr = normCourtRange(c);
+                        return (
+                          <div key={c.name} className="flex justify-between items-center text-sm px-2 py-1 bg-white rounded-lg shadow-sm border border-emerald-50">
+                            <span className="font-bold text-emerald-700">🎾 {c.name}</span>
+                            <span className="font-bold text-gray-700">{cr ? `${fmtHour(cr.s)}:00 - ${fmtHour(cr.e)}:00` : ''}</span>
+                          </div>
+                        );
+                      })
                     ) : (
                       <span className="text-xs text-gray-500">尚無詳細場地時間資料</span>
                     )}
@@ -1002,17 +1146,31 @@ export default function CalendarPage() {
                     )}
                   </div>
 
-                  <div className="bg-white rounded-xl p-3 border border-emerald-50 mt-2">
-                    <div className="flex justify-between items-center">
-                      <span className="text-xs text-gray-500">總場地費</span>
-                      <span className="font-bold text-gray-800">${selectedDayData.totalPrice || 0}</span>
-                    </div>
-                    <div className="flex justify-between items-center mt-1">
-                      <span className="text-xs text-gray-500">目前預估每人分攤</span>
-                      <span className="font-bold text-emerald-600 text-lg">${getFeeInfo(selectedDayData).fullFee}</span>
-                    </div>
-                  </div>
-                  <div className="text-[10px] text-gray-400 mt-2 text-center">💡 實際收費可能因人數變動，請依主揪指示付款</div>
+                  {isDropInSelected ? (
+                    <>
+                      <div className="bg-white rounded-xl p-3 border border-emerald-50 mt-2">
+                        <div className="flex justify-between items-center">
+                          <span className="text-xs text-gray-500">每人單價</span>
+                          <span className="font-bold text-emerald-600 text-lg">${Number(selectedDayData.dropInPrice) || 0}</span>
+                        </div>
+                      </div>
+                      <div className="text-[10px] text-gray-400 mt-2 text-center">💡 現場自付給場館，系統不對帳；臨打團請自行點連結報名</div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="bg-white rounded-xl p-3 border border-emerald-50 mt-2">
+                        <div className="flex justify-between items-center">
+                          <span className="text-xs text-gray-500">總場地費</span>
+                          <span className="font-bold text-gray-800">${selectedDayData.totalPrice || 0}</span>
+                        </div>
+                        <div className="flex justify-between items-center mt-1">
+                          <span className="text-xs text-gray-500">目前預估每人分攤</span>
+                          <span className="font-bold text-emerald-600 text-lg">${getFeeInfo(selectedDayData).fullFee}</span>
+                        </div>
+                      </div>
+                      <div className="text-[10px] text-gray-400 mt-2 text-center">💡 實際收費可能因人數變動，請依主揪指示付款</div>
+                    </>
+                  )}
                   
                   {/* ---------------------------------- */}
                 </div>
@@ -1022,7 +1180,7 @@ export default function CalendarPage() {
               {!selectedDayData.isBooked && !isPastSelected && !isSettingHost && (
                 <div className="bg-orange-50 rounded-2xl p-5 mb-6 border border-orange-100 text-center shadow-sm">
                   <div className="text-orange-800 font-bold text-sm mb-3">🔔 目前尚無主揪，你要幫大家訂場地嗎？</div>
-                  <button onClick={() => setIsSettingHost(true)} className="w-full py-3 bg-orange-500 text-white font-bold rounded-xl shadow-sm hover:bg-orange-600 active:scale-95 transition-transform">
+                  <button onClick={openNewHost} className="w-full py-3 bg-orange-500 text-white font-bold rounded-xl shadow-sm hover:bg-orange-600 active:scale-95 transition-transform">
                     🙋‍♂️ 我已訂到場地 (成為主揪)
                   </button>
                 </div>
@@ -1047,19 +1205,81 @@ export default function CalendarPage() {
                     <div>
                       <label className="block text-xs font-bold text-gray-500 mb-1.5">勾選場地</label>
                       <div className="flex flex-wrap gap-2">
+                        <label className={`flex items-center px-3 py-2 rounded-xl border border-dashed text-sm select-none transition-colors ${existingEventType === 'rental' ? 'opacity-40 cursor-not-allowed bg-gray-50 border-gray-300 text-gray-400' : hostMode === 'dropIn' ? 'cursor-pointer bg-orange-50 border-orange-400 text-orange-700 font-bold' : 'cursor-pointer bg-gray-50 border-gray-300 text-gray-600'}`}>
+                          <input
+                            type="checkbox"
+                            className="hidden"
+                            checked={hostMode === 'dropIn'}
+                            disabled={existingEventType === 'rental'}
+                            onChange={() => {
+                              if (hostMode === 'dropIn') { setHostMode('rental'); }
+                              else { setHostMode('dropIn'); setHostCourtsInfo([]); }
+                            }}
+                          />
+                          🏓 臨打團
+                        </label>
                         {venues.find(v => v.id === hostVenue)?.courtNames?.map((courtName: string) => {
                           const isSelected = hostCourtsInfo.some(c => c.name === courtName);
+                          const courtDisabled = existingEventType === 'dropIn';
                           return (
-                            <label key={courtName} className={`flex items-center px-3 py-2 rounded-xl border text-sm cursor-pointer transition-colors select-none ${isSelected ? 'bg-orange-50 border-orange-400 text-orange-700 font-bold' : 'bg-gray-50 border-gray-200 text-gray-600'}`}>
-                              <input type="checkbox" className="hidden" checked={isSelected} onChange={() => handleCourtToggle(courtName)} />
+                            <label key={courtName} className={`flex items-center px-3 py-2 rounded-xl border text-sm transition-colors select-none ${courtDisabled ? 'opacity-40 cursor-not-allowed bg-gray-50 border-gray-200 text-gray-400' : 'cursor-pointer'} ${!courtDisabled && isSelected ? 'bg-orange-50 border-orange-400 text-orange-700 font-bold' : !courtDisabled ? 'bg-gray-50 border-gray-200 text-gray-600' : ''}`}>
+                              <input type="checkbox" className="hidden" checked={isSelected} disabled={courtDisabled} onChange={() => { setHostMode('rental'); handleCourtToggle(courtName); }} />
                               {courtName}
                             </label>
                           )
                         })}
                       </div>
+                      {existingEventType === 'rental' && (
+                        <div className="text-[11px] text-red-500 font-bold mt-1.5">⚠️ 這天已經有包場，不能再開臨打團（需先取消訂場）</div>
+                      )}
+                      {existingEventType === 'dropIn' && (
+                        <div className="text-[11px] text-red-500 font-bold mt-1.5">⚠️ 這天已經有臨打團，不能再開包場（需先取消訂場）</div>
+                      )}
                     </div>
 
-                    {(hostCourtsInfo || []).length > 0 && (
+                    {hostMode === 'dropIn' && (
+                      <div className="bg-gray-50 p-3 rounded-xl border border-dashed border-orange-300 space-y-3">
+                        <div>
+                          <label className="block text-xs font-bold text-gray-500 mb-1.5">每人單價（現場自付，不對帳）</label>
+                          <div className="flex items-center">
+                            <span className="text-orange-500 font-bold mr-2">$</span>
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min={0}
+                              value={dropInPriceInput}
+                              onChange={e => setDropInPriceInput(e.target.value)}
+                              placeholder="例如：200"
+                              className="w-full bg-white border border-orange-200 rounded-lg px-3 py-2 text-sm font-bold text-gray-800 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-gray-500 mb-1.5">時間</label>
+                          <div className="flex items-center space-x-1">
+                            <select value={dropInStart} onChange={e => setDropInStart(e.target.value)} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
+                              {DROPIN_START_OPTIONS.map(t => <option key={`ds-${t}`} value={t}>{fmtClock(t)}</option>)}
+                            </select>
+                            <span className="text-gray-400 text-xs">-</span>
+                            <select value={dropInEnd} onChange={e => setDropInEnd(e.target.value)} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
+                              {DROPIN_END_OPTIONS.map(t => <option key={`de-${t}`} value={t} disabled={t === dropInStart}>{fmtClock(t, true)}</option>)}
+                            </select>
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-gray-500 mb-1.5">📝 本團備註</label>
+                          <input
+                            type="text"
+                            value={hostNote}
+                            onChange={e => setHostNote(e.target.value)}
+                            placeholder="請輸入本團注意事項..."
+                            className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-800 font-bold focus:outline-none focus:border-emerald-400"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {hostMode === 'rental' && (hostCourtsInfo || []).length > 0 && (
                       <div className="bg-gray-50 p-3 rounded-xl border border-gray-200 space-y-3">
                         
                         {/* ✨ 備註區塊 (去掉了多餘的背景色，直接融入外層大框) */}
@@ -1087,7 +1307,7 @@ export default function CalendarPage() {
                               </select>
                               <span className="text-gray-400 text-xs">-</span>
                               <select value={court.end} onChange={e => handleCourtTimeChange(court.name, 'end', Number(e.target.value))} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
-                                {timeOptions.map(t => <option key={`end-${t}`} value={t} disabled={t === court.start}>{t}:00</option>)}
+                                {endTimeOptions.map(t => <option key={`end-${t}`} value={t} disabled={t === court.start}>{t}:00</option>)}
                               </select>
                             </div>
                           </div>
@@ -1095,13 +1315,15 @@ export default function CalendarPage() {
                       </div>
                     )}
 
-                    <div className="bg-orange-50 rounded-xl p-3 border border-orange-100">
-                      <label className="block text-xs font-bold text-orange-700 mb-1">場地總費用</label>
-                      <div className="flex items-center">
-                        <span className="text-orange-500 font-bold mr-2">$</span>
-                        <input type="number" value={hostPrice} onChange={e => setHostPrice(Number(e.target.value))} className="w-full bg-white border border-orange-200 rounded-lg px-3 py-2 text-sm font-bold text-gray-800 focus:outline-none" />
+                    {hostMode === 'rental' && (
+                      <div className="bg-orange-50 rounded-xl p-3 border border-orange-100">
+                        <label className="block text-xs font-bold text-orange-700 mb-1">場地總費用</label>
+                        <div className="flex items-center">
+                          <span className="text-orange-500 font-bold mr-2">$</span>
+                          <input type="number" value={hostPrice} onChange={e => setHostPrice(Number(e.target.value))} className="w-full bg-white border border-orange-200 rounded-lg px-3 py-2 text-sm font-bold text-gray-800 focus:outline-none" />
+                        </div>
                       </div>
-                    </div>
+                    )}
                     <div className="flex space-x-3 pt-2">
                       <button onClick={() => setIsSettingHost(false)} className="flex-1 py-3 bg-gray-100 text-gray-600 text-sm font-bold rounded-xl active:scale-95">取消</button>
                       <button onClick={handleBecomeHost} className="flex-1 py-3 bg-orange-500 text-white text-sm font-bold rounded-xl shadow-md active:scale-95">確定發布</button>
@@ -1123,12 +1345,12 @@ export default function CalendarPage() {
                     const isThisUserHost = selectedDayData.isBooked && selectedDayData.host?.id === user.id;
                     const feeInfo = getFeeInfo(selectedDayData);
                     const playerFee = feeInfo.getPlayerFee(user);
-                    const canEditHours = selectedDayData.isBooked && (isAdmin || isHostEvent);
+                    const canEditHours = selectedDayData.isBooked && !isDropInSelected && (isAdmin || isHostEvent);
                     const userRange = feeInfo.getRange(user);
                     const userIsFull = feeInfo.isFull(user);
 
                     return (
-                      <div key={idx} className={`flex items-center justify-between bg-white border p-3 rounded-xl shadow-sm ${user.hasPaid || isThisUserHost ? 'border-emerald-200 bg-emerald-50/30' : 'border-gray-100'}`}>
+                      <div key={idx} className={`flex items-center justify-between bg-white border p-3 rounded-xl shadow-sm ${!isDropInSelected && (user.hasPaid || isThisUserHost) ? 'border-emerald-200 bg-emerald-50/30' : 'border-gray-100'}`}>
                         <div className="flex items-center space-x-3">
                           <div className={`w-10 h-10 rounded-full flex items-center justify-center text-lg ${user.color || 'bg-blue-100'}`}>{user.avatar}</div>
                           <div className="flex flex-col">
@@ -1136,7 +1358,7 @@ export default function CalendarPage() {
                               {user.name}{user.id === currentUser.id && '(你)'}
                               <span className="text-xs font-bold text-blue-600 ml-1">+{user.count || 1}</span>
                             </span>
-                            {selectedDayData.isBooked && (
+                            {selectedDayData.isBooked && !isDropInSelected && (
                               <span className="text-xs font-bold text-gray-600 mt-0.5">
                                 ${playerFee}{!userIsFull && ` · ${fmtRange(userRange)}`}
                               </span>
@@ -1176,7 +1398,7 @@ export default function CalendarPage() {
                         )}
                         
                         <>
-                          {selectedDayData.isBooked && (
+                          {selectedDayData.isBooked && !isDropInSelected && (
                           <>
                           {isThisUserHost && !isAdmin ? (
                             <span className="px-3 py-1.5 rounded-lg text-xs font-bold text-orange-500 bg-orange-50 border border-orange-100 shadow-sm">👑 主揪本人</span>
@@ -1213,7 +1435,7 @@ export default function CalendarPage() {
                   })}
                 </div>
 
-                {selectedDayData.isBooked && !isSettingHost && (
+                {selectedDayData.isBooked && !isDropInSelected && !isSettingHost && (
                   <div className="mt-6 mb-8">
                     {(() => {
                       const hostLiveInfo = allUsers.find(u => u.id === selectedDayData.host?.id);
