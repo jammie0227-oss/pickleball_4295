@@ -1,7 +1,7 @@
 "use client";
 import Link from 'next/link';
-import { useState, useEffect } from 'react';
-import { collection, doc, onSnapshot, setDoc, updateDoc, getDocs } from 'firebase/firestore';
+import { useState, useEffect, useRef } from 'react';
+import { collection, doc, onSnapshot, setDoc, updateDoc, getDocs, query, where, writeBatch, deleteDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useRouter } from 'next/navigation';
 
@@ -180,13 +180,55 @@ const getFeeInfo = (event: any) => {
   return { hours, minS, maxE, getRange, isFull, getPlayerFee, fullFee };
 };
 
+// ---------- 管理員互免對帳 ＋ 金卡（儲值）----------
+// 是否為管理員：一律以 users 文件的 isAdmin 為準（不讀 players 裡的舊快照）
+const isUserAdmin = (users: any[], id: unknown): boolean =>
+  typeof id === 'string' && (users || []).find(u => u.id === id)?.isAdmin === true;
+
+// 互免：主揪是管理員，且該球友也是管理員 → 視為已付（顯示層判斷，不寫入 hasPaid）
+const isMutualExempt = (event: any, p: any, users: any[]): boolean =>
+  isUserAdmin(users, event?.host?.id) && isUserAdmin(users, p?.id);
+
+// 共用「已付」判斷：hasPaid === true，或管理員互免
+const isPlayerPaid = (event: any, p: any, users: any[]): boolean =>
+  p?.hasPaid === true || isMutualExempt(event, p, users);
+
+// 重新報名時必須保留的欄位（付款與打球時段）
+const keepPlayerFields = (prev: any) => ({
+  hasPaid: prev?.hasPaid ?? false,
+  payMethod: prev?.payMethod ?? null,
+  walletTxId: prev?.walletTxId ?? null,
+  paidAmount: prev?.paidAmount ?? null,
+  playHours: prev?.playHours ?? null,
+  playRange: prev?.playRange ?? null,
+});
+
+// 切回未付：清掉四個付款欄位
+const stripPayment = (p: any) => {
+  const { payMethod, walletTxId, paidAmount, ...rest } = p || {};
+  return { ...rest, hasPaid: false };
+};
+
+type WalletCategory = 'topup' | 'venue' | 'meal' | 'other';
+const WALLET_CATEGORY_LABEL: Record<WalletCategory, string> = { topup: '加值儲值金', venue: '球場', meal: '餐費', other: '其他' };
+// 加值（＋）預設「加值儲值金」；扣款（－）預設「餐費」；球場只有扣款（－）才有
+const WALLET_CATEGORIES_IN: WalletCategory[] = ['topup', 'meal', 'other'];
+const WALLET_CATEGORIES_OUT: WalletCategory[] = ['venue', 'meal', 'other'];
+const walletDefaultCategory = (direction: 'in' | 'out'): WalletCategory => (direction === 'in' ? 'topup' : 'meal');
+const fmtMoney = (n: number) => (n < 0 ? `-$${Math.abs(n)}` : `$${n}`);
+
 export default function CalendarPage() {
   const router = useRouter();
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [allUsers, setAllUsers] = useState<any[]>([]);
 
   const [isProfileOpen, setIsProfileOpen] = useState(false);
-  const [profileTab, setProfileTab] = useState<'settings' | 'ledger'>('settings');
+  const [profileTab, setProfileTab] = useState<'wallet' | 'settings' | 'ledger'>('wallet');
+  // 金卡：交易紀錄（球友只監聽自己的、管理員監聽全部）
+  const [walletTxs, setWalletTxs] = useState<any[]>([]);
+  const [walletViewUserId, setWalletViewUserId] = useState(''); // 管理員檢視的球友（空字串＝自己）
+  const [walletForm, setWalletForm] = useState<null | { id?: string; userId: string; direction: 'in' | 'out'; date: string; amount: string; category: WalletCategory; note: string }>(null);
+  const busyRef = useRef<Set<string>>(new Set()); // 防連點
   const [editAvatar, setEditAvatar] = useState('');
   const [editPaymentInfo, setEditPaymentInfo] = useState('');
   const [editName, setEditName] = useState('');
@@ -205,8 +247,9 @@ export default function CalendarPage() {
       const eventData = monthData[dateStr] || { players: [] };
       
       // 濾掉自己舊的紀錄，換上新的人數
+      const prevRecord = (eventData.players || []).find((p: any) => p.id === currentUser.id);
       const updatedPlayers = (eventData.players || []).filter((p: any) => p.id !== currentUser.id);
-      updatedPlayers.push({ ...currentFullUser, count: multiSelectCount, hasPaid: false });
+      updatedPlayers.push({ ...currentFullUser, count: multiSelectCount, ...keepPlayerFields(prevRecord) });
       
       return setDoc(docRef, { players: updatedPlayers }, { merge: true });
     });
@@ -226,8 +269,9 @@ export default function CalendarPage() {
     const docRef = doc(db, 'events', selectedDateStr);
       // ✨ 加上問號 ?. 和 || []，確保無論如何 currentPlayers 絕對是個陣列
     const currentPlayers = monthData[selectedDateStr]?.players || [];
+    const prevRecord = currentPlayers.find((p: any) => p.id === targetUserId);
     const updatedPlayers = currentPlayers.filter((p: any) => p.id !== targetUserId);
-    updatedPlayers.push({ ...targetUser, count, hasPaid: false });
+    updatedPlayers.push({ ...targetUser, count, ...keepPlayerFields(prevRecord) });
     await setDoc(docRef, { players: updatedPlayers }, { merge: true });
     alert(`✅ 已成功幫 ${targetUser.name} 報名！`);
   };
@@ -236,15 +280,14 @@ export default function CalendarPage() {
   const handleAdminRemovePlayer = async (dateStr: string, playerToRemove: any) => {
     if (!confirm(`【管理員權限】\n確定要強制取消「${playerToRemove.name}」的報名嗎？`)) return;
     
-    const docRef = doc(db, 'events', dateStr);
     const eventData = monthData[dateStr];
     if (!eventData) return;
 
     // 濾掉這個人，保留其他人
     const updatedPlayers = (eventData.players || []).filter((p: any) => p.id !== playerToRemove.id);
     
-    // 更新回資料庫
-    await setDoc(docRef, { players: updatedPlayers }, { merge: true });
+    // 更新回資料庫（儲值付款的球友一併退回）
+    await commitEvent(dateStr, { players: updatedPlayers }, [playerToRemove]);
     alert(`✅ 已成功取消 ${playerToRemove.name} 的報名！`);
   };
 
@@ -333,6 +376,22 @@ export default function CalendarPage() {
     return () => { unsubEvents(); unsubVenues(); unsubUsers(); };
   }, [hostVenue]);
 
+  // 金卡交易：管理員監聽全部，球友只監聽自己的
+  const meId: string | null = currentUser?.id ?? null;
+  const meIsAdmin = allUsers.find(u => u.id === meId)?.isAdmin === true;
+  useEffect(() => {
+    if (!meId) return;
+    const src = meIsAdmin
+      ? collection(db, 'walletTransactions')
+      : query(collection(db, 'walletTransactions'), where('userId', '==', meId));
+    const unsub = onSnapshot(src, (snapshot) => {
+      const list: any[] = [];
+      snapshot.forEach(d => list.push({ id: d.id, ...d.data() }));
+      setWalletTxs(list);
+    }, () => setWalletTxs([]));
+    return () => unsub();
+  }, [meId, meIsAdmin]);
+
   // ✨ 精準計價引擎：支援跨夜加總
   useEffect(() => {
     const venue = venues.find(v => v.id === hostVenue);
@@ -368,36 +427,157 @@ export default function CalendarPage() {
   const timeOptions = Array.from({length: 24}, (_, i) => i); // 開始時間：0~23
   const endTimeOptions = Array.from({length: 24}, (_, i) => i + 1); // 結束時間：1~24（24 排最後）
 
+  // ---------- 金卡（儲值）----------
+  const getWalletBalance = (userId: string) =>
+    (walletTxs || []).reduce((sum: number, t: any) => (t.userId === userId ? sum + (Number(t.amount) || 0) : sum), 0);
+
+  // 儲值付款的球友要退回時，產生一筆正數退回交易（文件 ID 由扣款交易衍生，重複送出不會多筆）
+  const buildRefund = (dateStr: string, p: any) => {
+    if (p?.payMethod !== 'wallet' || typeof p?.walletTxId !== 'string' || p.walletTxId === '') return null;
+    const original = (walletTxs || []).find((t: any) => t.id === p.walletTxId);
+    const amt = Number(p.paidAmount) || Math.abs(Number(original?.amount) || 0);
+    if (!(amt > 0)) return null;
+    return {
+      id: `${p.walletTxId}_refund`,
+      data: { userId: p.id, date: formatDate(new Date()), amount: amt, category: 'venue' as WalletCategory, note: `退回 ${dateStr} 球場費`, eventDate: dateStr, createdBy: currentUser.id, createdAt: Date.now() },
+    };
+  };
+
+  // 同時寫入退回交易與場次資料（writeBatch，避免只成功一半）
+  const commitEvent = async (dateStr: string, eventFields: any, refundFor: any[] = []) => {
+    const batch = writeBatch(db);
+    (refundFor || []).forEach((p: any) => {
+      const r = buildRefund(dateStr, p);
+      if (r) batch.set(doc(db, 'walletTransactions', r.id), r.data);
+    });
+    batch.set(doc(db, 'events', dateStr), eventFields, { merge: true });
+    await batch.commit();
+  };
+
   const handleSignup = async (count: number) => {
     if (!selectedDateStr) return;
     const docRef = doc(db, 'events', selectedDateStr);
     const updatedPlayers = (selectedDayData.players || []).filter((p: any) => p.id !== currentUser.id);
     const prevRecord = (selectedDayData.players || []).find((p: any) => p.id === currentUser.id);
-    updatedPlayers.push({ ...currentFullUser, count, hasPaid: prevRecord?.hasPaid ?? false, playHours: prevRecord?.playHours ?? null, playRange: prevRecord?.playRange ?? null });
+    updatedPlayers.push({ ...currentFullUser, count, ...keepPlayerFields(prevRecord) });
     await setDoc(docRef, { players: updatedPlayers }, { merge: true });
   };
 
   const handleCancel = async () => {
     if (!selectedDateStr) return;
-    const docRef = doc(db, 'events', selectedDateStr);
+    const prevRecord = (selectedDayData.players || []).find((p: any) => p.id === currentUser.id);
     const updatedPlayers = (selectedDayData.players || []).filter((p: any) => p.id !== currentUser.id);
-    if (updatedPlayers.length === 0) await setDoc(docRef, { players: updatedPlayers, isBooked: false, host: null }, { merge: true });
-    else await setDoc(docRef, { players: updatedPlayers }, { merge: true });
+    // 退款一定要先於清除主揪／球場（同一個 batch）
+    if (updatedPlayers.length === 0) await commitEvent(selectedDateStr, { players: updatedPlayers, isBooked: false, host: null }, [prevRecord]);
+    else await commitEvent(selectedDateStr, { players: updatedPlayers }, [prevRecord]);
   };
 
   const handleMinus = () => { if (myCount <= 1) handleCancel(); else handleSignup(myCount - 1); };
   const handlePlus = () => { handleSignup(myCount + 1); };
 
+  // 切換付款：另付／核銷 → payMethod 'other'；切回未付時，儲值付款的自動退回
   const handleTogglePayment = async (dateStr: string, playerId: string, currentPaidStatus: boolean) => {
     if (!dateStr) return;
-    const docRef = doc(db, 'events', dateStr);
     const event = monthData[dateStr];
     if (!event) return;
+    const target = (event.players || []).find((p: any) => p.id === playerId);
+    if (!target) return;
+    const key = `${dateStr}_${playerId}`;
+    if (busyRef.current.has(key)) return;
+    busyRef.current.add(key);
+    try {
+      let refundFor: any[] = [];
+      let updatedPlayers;
+      if (currentPaidStatus) {
+        const refund = buildRefund(dateStr, target);
+        if (refund && !confirm(`此筆為儲值扣除，切回未付會退回 $${refund.data.amount} 到金卡。確定嗎？`)) return;
+        if (refund) refundFor = [target];
+        updatedPlayers = (event.players || []).map((p: any) => p.id === playerId ? stripPayment(p) : p);
+      } else {
+        updatedPlayers = (event.players || []).map((p: any) =>
+          p.id === playerId ? { ...p, hasPaid: true, payMethod: 'other' } : p
+        );
+      }
+      await commitEvent(dateStr, { players: updatedPlayers }, refundFor);
+    } finally {
+      busyRef.current.delete(key);
+    }
+  };
 
-    const updatedPlayers = (event.players || []).map((p: any) => 
-      p.id === playerId ? { ...p, hasPaid: !currentPaidStatus } : p
-    );
-    await setDoc(docRef, { players: updatedPlayers }, { merge: true });
+  // 儲值扣除：只限包場、主揪是管理員、該球友不是互免的管理員；餘額不足仍可扣（可變負數）
+  const handleWalletPay = async (dateStr: string, playerId: string) => {
+    const event = monthData[dateStr];
+    if (!event) return;
+    if (getEventType(event) !== 'rental' || !isUserAdmin(allUsers, event.host?.id)) return alert('主揪非管理員，無法使用儲值');
+    const target = (event.players || []).find((p: any) => p.id === playerId);
+    if (!target || isPlayerPaid(event, target, allUsers)) return;
+    const key = `${dateStr}_${playerId}`;
+    if (busyRef.current.has(key)) return;
+    const amount = getFeeInfo(event).getPlayerFee(target);
+    if (!(amount > 0)) return alert('此球友應繳金額為 0，無須扣款。');
+    const balance = getWalletBalance(playerId);
+    if (!confirm(`儲值扣除\n\n球友：${target.name}\n本次扣款：$${amount}\n目前餘額：${fmtMoney(balance)}\n扣款後餘額：${fmtMoney(balance - amount)}`)) return;
+    busyRef.current.add(key);
+    try {
+      // 同一場同一人可能多次扣款與退回：第 n 次扣款用不同文件 ID；連點則因 n 相同而只寫一筆
+      const n = (walletTxs || []).filter((t: any) => t.userId === playerId && t.eventDate === dateStr && Number(t.amount) < 0).length;
+      const txId = n === 0 ? `${dateStr}_${playerId}` : `${dateStr}_${playerId}_${n}`;
+      const updatedPlayers = (event.players || []).map((p: any) =>
+        p.id === playerId ? { ...p, hasPaid: true, payMethod: 'wallet', walletTxId: txId, paidAmount: amount } : p
+      );
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'walletTransactions', txId), {
+        userId: playerId, date: formatDate(new Date()), amount: -amount, category: 'venue' as WalletCategory,
+        note: `折抵 ${dateStr} 球場費`, eventDate: dateStr, createdBy: currentUser.id, createdAt: Date.now(),
+      });
+      batch.set(doc(db, 'events', dateStr), { players: updatedPlayers }, { merge: true });
+      await batch.commit();
+    } finally {
+      busyRef.current.delete(key);
+    }
+  };
+
+  const openWalletForm = (direction: 'in' | 'out', userId: string) => {
+    setWalletForm({ userId, direction, date: formatDate(new Date()), amount: '', category: walletDefaultCategory(direction), note: '' });
+  };
+
+  const handleSaveWalletForm = async () => {
+    if (!walletForm) return;
+    const raw = walletForm.amount.trim();
+    const n = Number(raw);
+    if (raw === '' || !Number.isInteger(n) || n <= 0) return alert('金額須為大於 0 的整數！');
+    if (!walletForm.date) return alert('請選擇日期！');
+    if (!isAdmin && walletForm.userId !== currentUser.id) return;
+    const signed = walletForm.direction === 'in' ? n : -n;
+    const note = typeof walletForm.note === 'string' ? walletForm.note.trim() : '';
+    if (walletForm.id) {
+      await updateDoc(doc(db, 'walletTransactions', walletForm.id), { date: walletForm.date, amount: signed, category: walletForm.category, note });
+    } else {
+      await setDoc(doc(collection(db, 'walletTransactions')), {
+        userId: walletForm.userId, date: walletForm.date, amount: signed, category: walletForm.category,
+        note, createdBy: currentUser.id, createdAt: Date.now(),
+      });
+    }
+    setWalletForm(null);
+  };
+
+  // 自動產生的場地費交易（有 eventDate）不能編輯／刪除給球友；管理員可編輯但任何人都不能手動刪
+  const canEditTx = (t: any) => isAdmin || (t.createdBy === currentUser.id && t.eventDate == null);
+  const canDeleteTx = (t: any) => t.eventDate == null && (isAdmin || t.createdBy === currentUser.id);
+
+  const handleEditWalletTx = (t: any) => {
+    const amt = Number(t.amount) || 0;
+    setWalletForm({
+      id: t.id, userId: t.userId, direction: amt >= 0 ? 'in' : 'out', date: typeof t.date === 'string' ? t.date : formatDate(new Date()),
+      amount: String(Math.abs(amt)), category: (['topup', 'venue', 'meal', 'other'].includes(t.category) ? t.category : 'other') as WalletCategory,
+      note: typeof t.note === 'string' ? t.note : '',
+    });
+  };
+
+  const handleDeleteWalletTx = async (t: any) => {
+    if (!canDeleteTx(t)) return;
+    if (!confirm('確定要刪除這筆交易嗎？')) return;
+    await deleteDoc(doc(db, 'walletTransactions', t.id));
   };
 
   const handleChangePlayRange = async (dateStr: string, playerId: string, range: { start: number; end: number } | null) => {
@@ -527,8 +707,10 @@ export default function CalendarPage() {
   const handleCancelHost = async () => {
     if (!selectedDateStr) return;
     if (!confirm('確定要取消訂場嗎？系統將恢復為「揪團中」狀態。')) return;
-    const docRef = doc(db, 'events', selectedDateStr);
-    await setDoc(docRef, { isBooked: false, host: null, timeInfo: null, hostCourtsInfo: [], totalPrice: 0, venue: null, eventType: null, dropInPrice: null, dropInStart: null, dropInEnd: null }, { merge: true });
+    // 儲值付款的球友先退款，並清掉四個付款欄位
+    const walletPlayers = (selectedDayData.players || []).filter((p: any) => p.payMethod === 'wallet');
+    const clearedPlayers = (selectedDayData.players || []).map((p: any) => p.payMethod === 'wallet' ? stripPayment(p) : p);
+    await commitEvent(selectedDateStr, { players: clearedPlayers, isBooked: false, host: null, timeInfo: null, hostCourtsInfo: [], totalPrice: 0, venue: null, eventType: null, dropInPrice: null, dropInStart: null, dropInEnd: null }, walletPlayers);
     setIsSettingHost(false);
   };
 
@@ -536,6 +718,9 @@ export default function CalendarPage() {
     setEditName(currentFullUser.name);
     setEditAvatar(currentFullUser.avatar);
     setEditPaymentInfo(currentFullUser.paymentInfo || '');
+    setProfileTab('wallet');
+    setWalletViewUserId('');
+    setWalletForm(null);
     setIsProfileOpen(true);
   };
 
@@ -614,11 +799,11 @@ export default function CalendarPage() {
     const feeInfo = getFeeInfo(event);
     const pricePerPerson = feeInfo.fullFee;
 
-    const paidPlayers = (event.players || []).filter((p: any) => p.hasPaid || p.id === currentUser.id);
+    const paidPlayers = (event.players || []).filter((p: any) => isPlayerPaid(event, p, allUsers) || p.id === currentUser.id);
     const otherPlayers = (event.players || []).filter((p: any) => p.id !== currentUser.id);
     
     const totalCollected = paidPlayers.reduce((sum: number, p: any) => sum + feeInfo.getPlayerFee(p), 0);
-    const isCompleted = otherPlayers.length > 0 && otherPlayers.every((p: any) => p.hasPaid);
+    const isCompleted = otherPlayers.length > 0 && otherPlayers.every((p: any) => isPlayerPaid(event, p, allUsers));
 
     const ledgerItem = { date, event, totalPlayersCount, pricePerPerson, feeInfo, totalCollected, otherPlayers, isCompleted };
     if (isCompleted) completedLedgers.push(ledgerItem);
@@ -760,7 +945,8 @@ export default function CalendarPage() {
   const getPaymentMsg = (dateStr: string, event: any) => {
     const feeInfo = getFeeInfo(event);
     const fmtPlayer = (p:any) => `${p.name}${p.count > 1 ? `(+${p.count})` : ''} $${feeInfo.getPlayerFee(p)}`;
-    const allPlayers: any[] = event.players || [];
+    // 互免的管理員不出現在催款名單
+    const allPlayers: any[] = (event.players || []).filter((p: any) => !isMutualExempt(event, p, allUsers));
     const fullList = allPlayers.filter((p:any) => feeInfo.isFull(p));
     const partLabels = Array.from(new Set(allPlayers.filter((p:any) => !feeInfo.isFull(p)).map((p:any) => fmtRange(feeInfo.getRange(p)))));
     const playerLines: string[] = [];
@@ -789,6 +975,20 @@ export default function CalendarPage() {
     return `💰 【場地費結算】\n📅 日期：${displayDate}\n🏟️ 總計費用：$${totalPrice}\n👥 分攤人數：${totalPlayers} 人\n💵 全程每人應繳：$${pricePerPerson}\n\n📝 繳費名單：\n${players}\n\n🏦 收款資訊：\n${bankInfo}\n\n🔗 系統連結：${appUrl}`;
   };
   // ------------------------------------
+  // 金卡檢視資料：管理員可選任何球友，一般球友只看自己
+  const walletViewId = isAdmin && walletViewUserId ? walletViewUserId : currentUser.id;
+  const walletViewUser = allUsers.find(u => u.id === walletViewId) || currentFullUser;
+  const walletViewTxs = (walletTxs || [])
+    .filter((t: any) => t.userId === walletViewId)
+    .sort((a: any, b: any) => String(b.date || '').localeCompare(String(a.date || '')) || (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+  const walletViewBalance = walletViewTxs.reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+  // 管理員看別人的金卡：顏色相反（球友加值＝管理員進帳）
+  const walletFlip = isAdmin && walletViewId !== currentUser.id;
+  const posClass = walletFlip ? 'text-red-600' : 'text-emerald-600';
+  const negClass = walletFlip ? 'text-emerald-600' : 'text-red-600';
+  const allBalances = allUsers
+    .map(u => ({ user: u, balance: getWalletBalance(u.id) }))
+    .sort((a, b) => a.balance - b.balance); // 負數排前面
   return (
     <main className="min-h-screen bg-gray-50 flex flex-col items-center py-8 px-4 font-sans relative overflow-hidden">
       
@@ -1348,9 +1548,15 @@ export default function CalendarPage() {
                     const canEditHours = selectedDayData.isBooked && !isDropInSelected && (isAdmin || isHostEvent);
                     const userRange = feeInfo.getRange(user);
                     const userIsFull = feeInfo.isFull(user);
+                    const userPaid = isPlayerPaid(selectedDayData, user, allUsers);
+                    const userExempt = isMutualExempt(selectedDayData, user, allUsers);
+                    const hostIsAdmin = isUserAdmin(allUsers, selectedDayData.host?.id);
+                    const walletUsable = selectedDayData.isBooked && !isDropInSelected && hostIsAdmin;
+                    const showBalance = walletUsable && !userExempt && (isAdmin || user.id === currentUser.id);
+                    const amountChanged = user.payMethod === 'wallet' && typeof user.paidAmount === 'number' && user.paidAmount !== playerFee;
 
                     return (
-                      <div key={idx} className={`flex items-center justify-between bg-white border p-3 rounded-xl shadow-sm ${!isDropInSelected && (user.hasPaid || isThisUserHost) ? 'border-emerald-200 bg-emerald-50/30' : 'border-gray-100'}`}>
+                      <div key={idx} className={`flex items-center justify-between bg-white border p-3 rounded-xl shadow-sm ${!isDropInSelected && (userPaid || isThisUserHost) ? 'border-emerald-200 bg-emerald-50/30' : 'border-gray-100'}`}>
                         <div className="flex items-center space-x-3">
                           <div className={`w-10 h-10 rounded-full flex items-center justify-center text-lg ${user.color || 'bg-blue-100'}`}>{user.avatar}</div>
                           <div className="flex flex-col">
@@ -1361,6 +1567,12 @@ export default function CalendarPage() {
                             {selectedDayData.isBooked && !isDropInSelected && (
                               <span className="text-xs font-bold text-gray-600 mt-0.5">
                                 ${playerFee}{!userIsFull && ` · ${fmtRange(userRange)}`}
+                              </span>
+                            )}
+                            {showBalance && (
+                              <span className="text-[10px] font-bold text-amber-600 mt-0.5">
+                                💳 儲值 {fmtMoney(getWalletBalance(user.id))}
+                                {amountChanged && <span className="text-red-500 ml-1">⚠️ 金額已變動（已扣 ${user.paidAmount}）</span>}
                               </span>
                             )}
                           </div>
@@ -1402,18 +1614,34 @@ export default function CalendarPage() {
                           <>
                           {isThisUserHost && !isAdmin ? (
                             <span className="px-3 py-1.5 rounded-lg text-xs font-bold text-orange-500 bg-orange-50 border border-orange-100 shadow-sm">👑 主揪本人</span>
-                          ) : (
-                            <button 
-                              onClick={() => canTogglePayment && handleTogglePayment(selectedDateStr, user.id, user.hasPaid)}
+                          ) : userExempt ? (
+                            <span className="px-2 py-1 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 shadow-sm whitespace-nowrap">已付 · 互免</span>
+                          ) : userPaid ? (
+                            <button
+                              onClick={() => canTogglePayment && handleTogglePayment(selectedDateStr, user.id, true)}
                               disabled={!canTogglePayment}
-                              className={`px-2 py-1 rounded-lg text-xs font-bold shadow-sm transition-all whitespace-nowrap ${
-                                user.hasPaid
-                                  ? 'bg-emerald-500 text-white border border-emerald-600' 
-                                  : 'bg-gray-100 text-gray-500 border border-gray-200 hover:bg-gray-200'
-                              } ${!canTogglePayment ? 'cursor-not-allowed opacity-80' : 'active:scale-95'}`}
+                              className={`px-2 py-1 rounded-lg text-xs font-bold shadow-sm transition-all whitespace-nowrap bg-emerald-500 text-white border border-emerald-600 ${!canTogglePayment ? 'cursor-not-allowed opacity-80' : 'active:scale-95'}`}
                             >
-                              {user.hasPaid ? '已付' : '未付'}
+                              {user.payMethod === 'wallet' ? '已付 · 儲值' : '已付'}
                             </button>
+                          ) : canTogglePayment ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={() => handleWalletPay(selectedDateStr, user.id)}
+                                className={`px-2 py-1 rounded-lg text-xs font-bold shadow-sm transition-all whitespace-nowrap border ${walletUsable ? 'bg-amber-50 text-amber-700 border-amber-300 active:scale-95' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'}`}
+                                title={walletUsable ? '從金卡儲值扣除' : '主揪非管理員，無法使用儲值'}
+                              >
+                                儲值扣除
+                              </button>
+                              <button
+                                onClick={() => handleTogglePayment(selectedDateStr, user.id, false)}
+                                className="px-2 py-1 rounded-lg text-xs font-bold shadow-sm transition-all whitespace-nowrap bg-gray-100 text-gray-600 border border-gray-200 hover:bg-gray-200 active:scale-95"
+                              >
+                                另付
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="px-2 py-1 rounded-lg text-xs font-bold text-gray-500 bg-gray-100 border border-gray-200 shadow-sm whitespace-nowrap opacity-80">未付</span>
                           )}
                           </>
                           )}
@@ -1535,11 +1763,116 @@ export default function CalendarPage() {
             </div>
 
             <div className="flex px-6 pt-4 space-x-4 border-b border-gray-100">
+              <button onClick={() => setProfileTab('wallet')} className={`pb-3 font-bold text-sm transition-colors border-b-2 ${profileTab === 'wallet' ? 'border-amber-500 text-amber-600' : 'border-transparent text-gray-400'}`}>💳 金卡</button>
               <button onClick={() => setProfileTab('settings')} className={`pb-3 font-bold text-sm transition-colors border-b-2 ${profileTab === 'settings' ? 'border-gray-800 text-gray-800' : 'border-transparent text-gray-400'}`}>個人設定</button>
               <button onClick={() => setProfileTab('ledger')} className={`pb-3 font-bold text-sm transition-colors border-b-2 ${profileTab === 'ledger' ? 'border-emerald-500 text-emerald-600' : 'border-transparent text-gray-400'}`}>我的對帳單</button>
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 bg-gray-50">
+              {profileTab === 'wallet' && (
+                <div className="space-y-4">
+                  {isAdmin && (
+                    <div className="bg-white p-4 rounded-2xl shadow-sm border border-red-100 space-y-2">
+                      <label className="block text-xs font-bold text-red-700">⚙️ 管理員：選擇球友</label>
+                      <select
+                        value={walletViewId}
+                        onChange={e => { setWalletViewUserId(e.target.value === currentUser.id ? '' : e.target.value); setWalletForm(null); }}
+                        className="w-full text-gray-900 bg-white opacity-100 border border-red-200 rounded-xl px-3 py-2 text-sm font-bold focus:outline-none"
+                      >
+                        {allUsers.map(u => <option key={u.id} value={u.id}>{u.avatar} {u.name}{u.id === currentUser.id ? '（我）' : ''}</option>)}
+                      </select>
+                      {walletFlip && <div className="text-[10px] text-gray-400">從管理員角度：球友加值＝進帳（紅），扣款＝出帳（綠）</div>}
+                    </div>
+                  )}
+
+                  <div className="bg-white p-5 rounded-2xl shadow-sm border border-amber-200 text-center">
+                    <div className="text-xs font-bold text-gray-500 mb-1">{walletViewUser?.avatar} {walletViewUser?.name} 的金卡餘額</div>
+                    <div className="text-3xl font-extrabold text-gray-800">{fmtMoney(walletViewBalance)}</div>
+                    <div className="flex space-x-2 mt-4">
+                      <button onClick={() => openWalletForm('in', walletViewId)} className="flex-1 py-2.5 bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold rounded-xl text-sm active:scale-95">＋ 加值</button>
+                      <button onClick={() => openWalletForm('out', walletViewId)} className="flex-1 py-2.5 bg-red-50 text-red-600 border border-red-200 font-bold rounded-xl text-sm active:scale-95">－ 扣儲值金</button>
+                    </div>
+                  </div>
+
+                  {walletForm && (
+                    <div className="bg-white p-4 rounded-2xl shadow-sm border-2 border-amber-300 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-sm font-bold text-gray-800">{walletForm.id ? '編輯交易' : '新增交易'}</span>
+                        <div className="flex rounded-lg overflow-hidden border border-gray-200 text-xs font-bold">
+                          <button onClick={() => setWalletForm({ ...walletForm, direction: 'in', category: WALLET_CATEGORIES_IN.includes(walletForm.category) ? walletForm.category : walletDefaultCategory('in') })} className={`px-3 py-1.5 ${walletForm.direction === 'in' ? 'bg-emerald-500 text-white' : 'bg-white text-gray-500'}`}>＋ 加值</button>
+                          <button onClick={() => setWalletForm({ ...walletForm, direction: 'out', category: WALLET_CATEGORIES_OUT.includes(walletForm.category) ? walletForm.category : walletDefaultCategory('out') })} className={`px-3 py-1.5 ${walletForm.direction === 'out' ? 'bg-red-500 text-white' : 'bg-white text-gray-500'}`}>－ 扣儲值金</button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-500 mb-1">日期</label>
+                          <input type="date" value={walletForm.date} onChange={e => setWalletForm({ ...walletForm, date: e.target.value })} className="w-full text-gray-900 bg-white opacity-100 border border-gray-200 rounded-lg px-2 py-2 text-sm font-bold focus:outline-none" />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-500 mb-1">金額（整數）</label>
+                          <input type="number" inputMode="numeric" min={1} step={1} value={walletForm.amount} onChange={e => setWalletForm({ ...walletForm, amount: e.target.value })} placeholder="例如：1000" className="w-full text-gray-900 bg-white border border-gray-200 rounded-lg px-2 py-2 text-sm font-bold focus:outline-none" />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-gray-500 mb-1">類別</label>
+                        <select value={walletForm.category} onChange={e => setWalletForm({ ...walletForm, category: e.target.value as WalletCategory })} className="w-full text-gray-900 bg-white opacity-100 border border-gray-200 rounded-lg px-2 py-2 text-sm font-bold focus:outline-none">
+                          {Array.from(new Set([...(walletForm.direction === 'in' ? WALLET_CATEGORIES_IN : WALLET_CATEGORIES_OUT), ...(walletForm.id ? [walletForm.category] : [])])).map(c => <option key={c} value={c}>{WALLET_CATEGORY_LABEL[c]}</option>)}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-gray-500 mb-1">備註（例如帳號後五碼）</label>
+                        <input type="text" value={walletForm.note} onChange={e => setWalletForm({ ...walletForm, note: e.target.value })} className="w-full text-gray-900 bg-white border border-gray-200 rounded-lg px-2 py-2 text-sm font-bold focus:outline-none" />
+                      </div>
+                      <div className="flex space-x-2">
+                        <button onClick={() => setWalletForm(null)} className="flex-1 py-2.5 bg-gray-100 text-gray-600 font-bold rounded-xl text-sm active:scale-95">取消</button>
+                        <button onClick={handleSaveWalletForm} className="flex-1 py-2.5 bg-gray-800 text-white font-bold rounded-xl text-sm active:scale-95">儲存</button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
+                    <div className="grid grid-cols-[4.5rem_1fr_3rem_1fr] gap-1 px-3 py-2 bg-gray-50 border-b border-gray-100 text-[11px] font-bold text-gray-500">
+                      <span>日期</span><span className="text-right">金額</span><span className="text-center">類別</span><span>備註</span>
+                    </div>
+                    {walletViewTxs.length === 0 ? (
+                      <div className="text-center text-gray-400 py-8 text-sm">尚無交易紀錄</div>
+                    ) : walletViewTxs.map((t: any) => {
+                      const amt = Number(t.amount) || 0;
+                      return (
+                        <div key={t.id} className="px-3 py-2 border-b border-gray-50 last:border-0">
+                          <div className="grid grid-cols-[4.5rem_1fr_3rem_1fr] gap-1 items-center text-xs">
+                            <span className="text-gray-500 font-medium">{typeof t.date === 'string' ? t.date.slice(2) : ''}</span>
+                            <span className={`text-right font-extrabold ${amt >= 0 ? posClass : negClass}`}>{amt >= 0 ? '+' : '-'}${Math.abs(amt)}</span>
+                            <span className="text-center text-gray-600 font-bold">{WALLET_CATEGORY_LABEL[t.category as WalletCategory] || '其他'}</span>
+                            <span className="text-gray-600 break-words">{typeof t.note === 'string' ? t.note : ''}</span>
+                          </div>
+                          {(canEditTx(t) || canDeleteTx(t)) && (
+                            <div className="flex justify-end space-x-2 mt-1">
+                              {canEditTx(t) && <button onClick={() => handleEditWalletTx(t)} className="text-[10px] font-bold text-gray-500 bg-gray-100 px-2 py-0.5 rounded active:scale-95">編輯</button>}
+                              {canDeleteTx(t) && <button onClick={() => handleDeleteWalletTx(t)} className="text-[10px] font-bold text-red-500 bg-red-50 px-2 py-0.5 rounded active:scale-95">刪除</button>}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {isAdmin && (
+                    <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-4">
+                      <div className="text-xs font-bold text-gray-500 mb-2">👥 全體球友餘額（負數在前）</div>
+                      <div className="space-y-1">
+                        {allBalances.map(({ user: u, balance }) => (
+                          <button key={u.id} onClick={() => { setWalletViewUserId(u.id === currentUser.id ? '' : u.id); setWalletForm(null); }} className="w-full flex justify-between items-center text-sm px-2 py-1.5 rounded-lg hover:bg-gray-50 active:scale-[0.99]">
+                            <span className="font-bold text-gray-700">{u.avatar} {u.name}</span>
+                            <span className={`font-extrabold ${balance < 0 ? 'text-red-500' : 'text-gray-700'}`}>{fmtMoney(balance)}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {profileTab === 'settings' && (
                 <div className="space-y-6">
                   <div className="bg-white p-5 rounded-2xl shadow-sm border border-gray-100">
@@ -1641,29 +1974,40 @@ export default function CalendarPage() {
                             </div>
                             
                             <div className="space-y-2">
-                              {ledger.otherPlayers.sort((a: any, b: any) => (a.hasPaid === b.hasPaid ? 0 : a.hasPaid ? 1 : -1)).map((p: any) => (
+                              {[...ledger.otherPlayers].sort((x: any, y: any) => {
+                                const px = isPlayerPaid(ledger.event, x, allUsers), py = isPlayerPaid(ledger.event, y, allUsers);
+                                return px === py ? 0 : px ? 1 : -1;
+                              }).map((p: any) => {
+                                const paid = isPlayerPaid(ledger.event, p, allUsers);
+                                const exempt = isMutualExempt(ledger.event, p, allUsers);
+                                return (
                                 <div key={p.id} className="flex justify-between items-center text-sm bg-white p-2 rounded-lg border border-gray-100 shadow-sm">
                                   <div className="flex items-center space-x-2">
                                     <span>{p.avatar}</span>
-                                    <span className={`font-medium ${p.hasPaid ? 'text-gray-400 line-through' : 'text-gray-700'}`}>
+                                    <span className={`font-medium ${paid ? 'text-gray-400 line-through' : 'text-gray-700'}`}>
                                       {p.name} <span className="text-xs">(+{p.count}){!ledger.feeInfo.isFull(p) && ` ${fmtRange(ledger.feeInfo.getRange(p))}`}</span>
                                     </span>
                                   </div>
                                   <div className="flex items-center space-x-3">
-                                    <span className={`font-bold ${p.hasPaid ? 'text-gray-400' : 'text-red-500'}`}>${ledger.feeInfo.getPlayerFee(p)}</span>
-                                    <button
-                                      onClick={() => handleTogglePayment(ledger.date, p.id, p.hasPaid)}
-                                      className={`px-3 py-1 rounded text-xs font-bold active:scale-95 transition-all ${
-                                        p.hasPaid 
-                                          ? 'bg-gray-100 text-gray-500 border border-gray-200' 
-                                          : 'bg-emerald-50 text-emerald-600 border border-emerald-200'
-                                      }`}
-                                    >
-                                      {p.hasPaid ? '取消' : '核銷'}
-                                    </button>
+                                    <span className={`font-bold ${paid ? 'text-gray-400' : 'text-red-500'}`}>${ledger.feeInfo.getPlayerFee(p)}</span>
+                                    {exempt ? (
+                                      <span className="px-2 py-1 rounded text-[10px] font-bold bg-emerald-50 text-emerald-600 border border-emerald-200">已付 · 互免</span>
+                                    ) : (
+                                      <button
+                                        onClick={() => handleTogglePayment(ledger.date, p.id, paid)}
+                                        className={`px-3 py-1 rounded text-xs font-bold active:scale-95 transition-all ${
+                                          paid
+                                            ? 'bg-gray-100 text-gray-500 border border-gray-200'
+                                            : 'bg-emerald-50 text-emerald-600 border border-emerald-200'
+                                        }`}
+                                      >
+                                        {paid ? (p.payMethod === 'wallet' ? '取消（儲值）' : '取消') : '核銷'}
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
-                              ))}
+                                );
+                              })}
                             </div>
                           </div>
                         </div>

@@ -25,6 +25,8 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
     * 備註拆分為 `parkingNote`（停車備註）與 `bookingNote`（一般預約備註），不再使用舊的單一 `note` 欄位。
     * 預設費率保留球場層級的 `weekdayPricing`、`saturdayPricing`、`sundayPricing`。
     * 場地獨立費率使用可選欄位 `courtPricing`（以場地名稱為 key，存放該場地的平日、週六、週日 24 小時費率）；未設專屬費率時自動退回使用球場預設費率，向下相容舊資料。
+  * `walletTransactions`（金卡儲值）：一筆交易一份文件。欄位 `userId`、`date`（`YYYY-MM-DD`）、`amount`（非零整數，正＝加值、負＝扣款）、`category`（`'topup'` 加值儲值金／`'venue'` 球場／`'meal'` 餐費／`'other'` 其他；加值＋可選 topup（預設）／餐費／其他，扣款－可選 venue／meal（預設）／other，球場只有扣款才有）、`note`、`eventDate?`（自動扣款／退回才有，對應 events Document ID）、`createdBy`、`createdAt`（毫秒數）。餘額＝該使用者所有 `amount` 加總（`getWalletBalance`，不存快取），允許負數。球友只監聽自己的（`where('userId','==',自己)`），管理員監聽全部。
+    * 場次扣款交易 ID：第 1 次 `${eventDate}_${userId}`，同場再次扣款為 `${eventDate}_${userId}_${n}`；退回交易 ID 為 `${walletTxId}_refund`（重複送出不會多筆）。交易與 `events` 一律用 `writeBatch` 一起寫入（`commitEvent`）。
   * `events`：
     * Document ID 為日期字串（`YYYY-MM-DD`），一天只有一場；同一天已有包場就不能開臨打團，反之亦然（`handleBecomeHost` 會擋下並提示）。
     * `eventType?: 'rental' | 'dropIn'`：沒有此欄位（或為 null）的舊資料一律視為包場（`getEventType(event)`）。
@@ -32,6 +34,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
     * 包含 `players`、`hostCourtsInfo`、`venue`、`hostNote`（本團專屬備註，如教練課）、`totalPrice`、`hourCosts` 等欄位。
     * `hourCosts?: Record<number, number>`：開團／編輯開團時寫入的「逐小時總場地費」快照（key 為正規化小時，跨夜時可 ≥ 24，例如 22 點場 → 22、23，凌晨 0 點 → 24）。舊資料可能沒有此欄位。
     * `players` 陣列中的每位球友可包含 `playRange?: { start: number; end: number } | null`（整點小時，`end` 為不含的結束時間，跨夜時 `end` 可 ≥ 24；`null` 或 `undefined` 代表打全程）。
+    * `players` 每位球友另有付款欄位：`hasPaid`、`payMethod?: 'wallet' | 'other'`、`walletTxId?`、`paidAmount?`（儲值扣款當下金額快照）。沒有 `payMethod` 的舊資料視為「已付，未指定方式」。重新報名／改人數／代報名一律用 `keepPlayerFields(prev)` 保留 `hasPaid`、`payMethod`、`walletTxId`、`paidAmount`、`playHours`、`playRange`；切回未付用 `stripPayment(p)` 清除四個付款欄位。
     * `playHours?: number | null` 為舊欄位，僅供向下相容：無 `playRange` 時視為「從最早租場時間起算 N 小時」；寫入新 `playRange` 時會將 `playHours` 設為 `null`。
     * 結束時間 24 的存法：新資料的場地 `end` 直接存 `24`（午夜），舊資料的 `end: 0` 仍可用，兩種並存；所有計算一律先經 `normCourtRange`。timeInfo 為所有場地的最早開始／最晚結束（跨夜時 end 為隔天小時數）。
 
@@ -70,6 +73,17 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   * 已報名名單中，只有該場次主揪與管理員可見「開始 － 結束」兩個 `<select>`（須加 iOS 樣式），選項僅限有租場的整點；時間以純數字顯示（`19`、`20`，不加 `:00`，跨夜結束顯示 `24`）。
   * 選回全程範圍時存為 `playRange: null`；名單旁顯示 `$金額`，非全程再加 ` · 20-21`。
   * 球友自己調整報名人數（`handleSignup`）時，必須保留原有的 `hasPaid`、`playHours`、`playRange`。
+* **管理員互免與「已付」判斷（`isPlayerPaid`）**：
+  * 是否為管理員一律用 `isUserAdmin(allUsers, id)`（讀 `users.isAdmin`），不可讀 `players` 內的 `isAdmin` 快照。
+  * 互免（`isMutualExempt`）：主揪是管理員時，另一位管理員視為已付（顯示層判斷，不寫入 `hasPaid`）；費用仍計入總額與分攤，但不顯示付款按鈕、不計入尚缺、不出現在 `getPaymentMsg` 繳費名單。主揪是一般球友時，管理員照常付款。
+  * 所有「是否已付」一律走 `isPlayerPaid(event, p, allUsers)`（`p.hasPaid === true` 或互免），不可直接讀 `p.hasPaid`：已收／尚缺、`isCompleted`、名單邊框與按鈕、對帳單核銷清單、催款名單。
+* **金卡（儲值）付款**：
+  * 只有「包場、主揪是管理員、該球友不是互免」才可「儲值扣除」；主揪非管理員時按鈕灰色，點擊提示「主揪非管理員，無法使用儲值」，只能「另付」。臨打團完全不顯示付款與金卡按鈕。
+  * 儲值扣除（`handleWalletPay`）先跳確認（本次扣款／目前餘額／扣款後餘額），餘額不足仍可扣；寫入 `payMethod: 'wallet'`、`hasPaid: true`。「另付」與對帳單「核銷」只寫 `payMethod: 'other'`，不碰金卡。
+  * 切回未付（`handleTogglePayment`）若原為 `wallet`，自動新增正數退回交易（不刪原交易）。`handleCancelHost`、`handleCancel`（含最後一位）、`handleAdminRemovePlayer` 都必須先對儲值付款的球友退款（`commitEvent`）。
+  * 扣款後應繳金額改變，只顯示「⚠️ 金額已變動（已扣 $X）」，不自動補扣／補退。
+  * 權限：球友只能對自己新增交易；管理員可對任何人新增。管理員可編輯任何交易；球友只能編輯／刪除自己手動新增（`createdBy` 為自己且無 `eventDate`）的交易；有 `eventDate` 的自動交易任何人都不能手動刪（靠切回未付退回）。金額由「加值／扣儲值金」按鈕決定正負，輸入須為大於 0 的整數。
+  * 個人儀表板預設開「💳 金卡」分頁（`profileTab` 為 `'wallet' | 'settings' | 'ledger'`）：餘額、加值／扣儲值金表單、交易紀錄（日期／金額／類別／備註）。球友自己看：加值綠、扣款紅；管理員檢視**其他球友**時顏色相反（加值紅、扣款綠）。管理員另有球友選擇器與全體餘額列表（負數排前面）。
 * **催款訊息格式（`getPaymentMsg`）**：「繳費名單」依時段分組，第一組為 `全程：…`，其後依時段 `20-21：…`；每位球友格式為 `姓名(+人數) $金額`；總覽列為「全程每人應繳」。
 * **場地價目表總覽（`app/calendar/page.tsx`）**：
   * 費率完全相同的場地自動合併為同一組；若只有 1 組費率維持單一簡潔表格。
