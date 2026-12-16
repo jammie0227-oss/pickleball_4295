@@ -138,11 +138,15 @@ const getFeeInfo = (event: any) => {
   const coverCount = (h: number) => ranges.filter(r => h >= r.s && h < r.e).length;
   const totalCourtHours = hours.reduce((sum, h) => sum + coverCount(h), 0);
   const stored = event?.hourCosts && typeof event.hourCosts === 'object' ? event.hourCosts : null;
-  // 舊資料沒有逐小時費用快照時，依場地數量比例拆分總費用
+  const storedSum = stored ? hours.reduce((sum, h) => sum + (Number(stored[h]) || 0), 0) : 0;
+  // 以主揪填的 totalPrice 為準（可能因國定假日手動改價）：hourCosts 只當各小時的比例。
+  // 舊資料沒有逐小時費用快照（或快照全為 0）時，依場地數量比例拆分總費用
   const costOf = (h: number): number =>
-    stored && typeof stored[h] === 'number'
-      ? stored[h]
+    storedSum > 0
+      ? ((Number(stored[h]) || 0) * totalPrice) / storedSum
       : totalCourtHours > 0 ? (totalPrice * coverCount(h)) / totalCourtHours : 0;
+  // 扣掉浮點誤差再進位，避免剛好整除時多收 1 元
+  const ceilFee = (n: number) => Math.ceil(n - 1e-6);
 
   const getRange = (p: any): { s: number; e: number } => {
     const pr = p?.playRange;
@@ -167,15 +171,15 @@ const getFeeInfo = (event: any) => {
   const unallocated = hours.reduce((sum, h) => sum + (headcount[h] === 0 ? costOf(h) : 0), 0);
 
   const getPlayerFee = (p: any): number => {
-    if (hours.length === 0) return Math.ceil((totalPrice / totalCount) * (p.count || 1));
+    if (hours.length === 0) return ceilFee((totalPrice / totalCount) * (p.count || 1));
     const mine = hours.filter(h => covers(p, h));
     if (mine.length === 0) return 0;
     const perHead = mine.reduce((sum, h) => sum + costOf(h) / headcount[h], 0) + unallocated / totalCount;
-    return Math.ceil(perHead * (p.count || 1));
+    return ceilFee(perHead * (p.count || 1));
   };
   const fullFee = hours.length === 0
-    ? Math.ceil(totalPrice / totalCount)
-    : Math.ceil(hours.reduce((sum, h) => sum + (headcount[h] > 0 ? costOf(h) / headcount[h] : 0), 0) + unallocated / totalCount);
+    ? ceilFee(totalPrice / totalCount)
+    : ceilFee(hours.reduce((sum, h) => sum + (headcount[h] > 0 ? costOf(h) / headcount[h] : 0), 0) + unallocated / totalCount);
 
   return { hours, minS, maxE, getRange, isFull, getPlayerFee, fullFee };
 };
@@ -319,7 +323,8 @@ export default function CalendarPage() {
   const [hostVenue, setHostVenue] = useState('');
   const [hostCourtsInfo, setHostCourtsInfo] = useState<{name: string, start: number, end: number}[]>([]);
   const [hostNote, setHostNote] = useState(''); // ✨ 每日揪團的專屬備註
-  const [hostPrice, setHostPrice] = useState(0);
+  const [hostPrice, setHostPrice] = useState(0); // 系統依預設費率試算
+  const [manualPrice, setManualPrice] = useState<number | null>(null); // 主揪手動改價（null＝用試算）
   const [hostMode, setHostMode] = useState<EventType>('rental');
   const [dropInPriceInput, setDropInPriceInput] = useState('');
   const [dropInStart, setDropInStart] = useState('19:00');
@@ -663,7 +668,7 @@ export default function CalendarPage() {
       host: currentFullUser,
       timeInfo: { start: minStart, end: maxEnd, hours: maxEndNorm - minStart },
       hostCourtsInfo: hostCourtsInfo,
-      totalPrice: hostPrice,
+      totalPrice: manualPrice ?? hostPrice,
       hourCosts: computeHourCosts(selectedVenueData, selectedDateStr, hostCourtsInfo),
       dropInPrice: null,
       dropInStart: null,
@@ -676,6 +681,7 @@ export default function CalendarPage() {
 
   // 開新團：重設表單（預設包場），並確保有選到球場
   const openNewHost = () => {
+    setManualPrice(null);
     setHostMode('rental');
     setDropInPriceInput('');
     setDropInStart('19:00');
@@ -686,6 +692,12 @@ export default function CalendarPage() {
   };
 
   const openEditHost = () => {
+    // 已存的總額和預設費率試算不同＝主揪改過價，編輯時要保留
+    const savedCosts = selectedDayData.hourCosts
+      || computeHourCosts(selectedDayData.venue, selectedDateStr || '', selectedDayData.hostCourtsInfo || []);
+    const baseline = Object.values(savedCosts).reduce((sum: number, v: any) => sum + (Number(v) || 0), 0);
+    const saved = Number(selectedDayData.totalPrice) || 0;
+    setManualPrice(saved > 0 && saved !== baseline ? saved : null);
     setHostVenue(selectedDayData.venue?.id || venues[0]?.id || '');
     if (getEventType(selectedDayData) === 'dropIn') {
       setHostMode('dropIn');
@@ -1520,8 +1532,14 @@ export default function CalendarPage() {
                         <label className="block text-xs font-bold text-orange-700 mb-1">場地總費用</label>
                         <div className="flex items-center">
                           <span className="text-orange-500 font-bold mr-2">$</span>
-                          <input type="number" value={hostPrice} onChange={e => setHostPrice(Number(e.target.value))} className="w-full bg-white border border-orange-200 rounded-lg px-3 py-2 text-sm font-bold text-gray-800 focus:outline-none" />
+                          <input type="number" value={manualPrice ?? hostPrice} onChange={e => setManualPrice(Number(e.target.value))} className="w-full bg-white border border-orange-200 rounded-lg px-3 py-2 text-sm font-bold text-gray-800 focus:outline-none" />
                         </div>
+                        {manualPrice !== null && manualPrice !== hostPrice && (
+                          <div className="flex justify-between items-center mt-1.5 text-[11px] text-orange-700">
+                            <span>✏️ 已手動改價（系統試算 ${hostPrice}）</span>
+                            <button type="button" onClick={() => setManualPrice(null)} className="font-bold underline">恢復試算</button>
+                          </div>
+                        )}
                       </div>
                     )}
                     <div className="flex space-x-3 pt-2">

@@ -60,7 +60,8 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 * **球友個人費用（逐小時分攤，`getFeeInfo`）**：
   * 以整點小時為單位（不支援半小時、不提供 0h 免費選項）。
   * 每位球友金額 = 其涵蓋的每個小時「該小時場地費 ÷ 該小時實際人數（`count` 加總）」之總和 × `count`，**僅在最後整筆 `Math.ceil` 一次**，不要逐小時進位。
-  * 該小時場地費優先讀 `event.hourCosts`；舊資料無此欄位時，依各小時同時租用的場地數量比例拆分 `totalPrice`。
+  * `totalPrice` 一律為準（主揪可手動改價，如國定假日）：`event.hourCosts` 只當各小時的比例，等比例縮放到總和 = `totalPrice`；舊資料無此欄位（或全為 0）時，依各小時同時租用的場地數量比例拆分。
+  * 開團表單的手動價格存在 `manualPrice`（`null` 代表用試算值 `hostPrice`），編輯開團時必須保留，不可被試算覆蓋。
   * 若某小時沒有任何人打（例如主揪縮短自己的時段），該小時費用平均分給所有人，避免除以 0。
   * 「全程每人」顯示值為 `fullFee`；所有結算／收款統計（已收、尚缺、核銷金額、催款訊息）必須使用 `getFeeInfo(event).getPlayerFee(p)`，不可再用單一均分金額。
 * **時間顯示（24 取代 0）**：只改顯示不改計算。`fmtHour`：開始為 0 顯示 0，其餘 24 的倍數顯示 24（`h === 0 ? 0 : (h % 24 === 0 ? 24 : h % 24)`）。場地時段顯示、月曆格、提醒訊息整體時間一律走 `normCourtRange`／`getOverallRange`，不可直接用原始 `start`/`end` 取 min/max；判斷時間是否存在用 `!= null`，不可用 `||` 或 truthy（會把 0 誤判）。
