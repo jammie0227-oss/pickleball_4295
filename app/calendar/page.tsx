@@ -1589,7 +1589,7 @@ export default function CalendarPage() {
                             )}
                             {showBalance && (
                               <span className="text-[10px] font-bold text-amber-600 mt-0.5">
-                                💳 儲值 {fmtMoney(getWalletBalance(user.id))}
+                                💳 {fmtMoney(getWalletBalance(user.id))}
                                 {amountChanged && <span className="text-red-500 ml-1">⚠️ 金額已變動（已扣 ${user.paidAmount}）</span>}
                               </span>
                             )}
@@ -1633,7 +1633,7 @@ export default function CalendarPage() {
                           {isThisUserHost && !isAdmin ? (
                             <span className="px-3 py-1.5 rounded-lg text-xs font-bold text-orange-500 bg-orange-50 border border-orange-100 shadow-sm">👑 主揪本人</span>
                           ) : userExempt ? (
-                            <span className="px-2 py-1 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 shadow-sm whitespace-nowrap">已付 · 互免</span>
+                            <span className="px-2 py-1 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 shadow-sm whitespace-nowrap">已付</span>
                           ) : userPaid ? (
                             <button
                               onClick={() => canTogglePayment && handleTogglePayment(selectedDateStr, user.id, true)}
@@ -1646,10 +1646,10 @@ export default function CalendarPage() {
                             <div className="flex items-center gap-1">
                               <button
                                 onClick={() => handleWalletPay(selectedDateStr, user.id)}
-                                className={`px-2 py-1 rounded-lg text-xs font-bold shadow-sm transition-all whitespace-nowrap border ${walletUsable ? 'bg-amber-50 text-amber-700 border-amber-300 active:scale-95' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'}`}
+                                className={`px-2 py-1 rounded-lg text-[10px] leading-tight font-bold shadow-sm transition-all border ${walletUsable ? 'bg-amber-50 text-amber-700 border-amber-300 active:scale-95' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'}`}
                                 title={walletUsable ? '從金卡儲值扣除' : '主揪非管理員，無法使用儲值'}
                               >
-                                儲值扣除
+                                儲值<br />扣除
                               </button>
                               <button
                                 onClick={() => handleTogglePayment(selectedDateStr, user.id, false)}
@@ -2009,7 +2009,7 @@ export default function CalendarPage() {
                                   <div className="flex items-center space-x-3">
                                     <span className={`font-bold ${paid ? 'text-gray-400' : 'text-red-500'}`}>${ledger.feeInfo.getPlayerFee(p)}</span>
                                     {exempt ? (
-                                      <span className="px-2 py-1 rounded text-[10px] font-bold bg-emerald-50 text-emerald-600 border border-emerald-200">已付 · 互免</span>
+                                      <span className="px-2 py-1 rounded text-[10px] font-bold bg-emerald-50 text-emerald-600 border border-emerald-200">已付</span>
                                     ) : (
                                       <button
                                         onClick={() => handleTogglePayment(ledger.date, p.id, paid)}
