@@ -332,7 +332,7 @@ export default function CalendarPage() {
 
   const getCalendarGrid = () => {
     const firstDay = new Date(viewYear, viewMonth, 1);
-    const startDayOfWeek = firstDay.getDay(); 
+    const startDayOfWeek = (firstDay.getDay() + 6) % 7; // 週一為每週第一天，週日排最右
     const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
     const daysInPrevMonth = new Date(viewYear, viewMonth, 0).getDate();
     const grid = [];
@@ -1029,9 +1029,9 @@ export default function CalendarPage() {
       {/* 日曆主體 */}
       <div className="w-full max-w-md bg-white rounded-[2rem] shadow-sm p-5 border border-gray-100 relative">
 
-        {/* 下方原本的星期排列維持不動 */}
+        {/* 星期排列：一～日 */}
         <div className="grid grid-cols-7 gap-2 mb-4 text-center">
-          {weekDays.map((day, idx) => <div key={day} className={`text-xs font-bold ${idx === 0 || idx === 6 ? 'text-orange-400' : 'text-gray-400'}`}>{day}</div>)}
+          {[...weekDays.slice(1), weekDays[0]].map((day, idx) => <div key={day} className={`text-xs font-bold ${idx >= 5 ? 'text-orange-400' : 'text-gray-400'}`}>{day}</div>)}
         </div>
         <div className="grid grid-cols-7 gap-2">
           {calendarGrid.map((dayItem, idx) => {
