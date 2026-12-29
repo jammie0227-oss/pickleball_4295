@@ -26,9 +26,13 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
     * 預設費率保留球場層級的 `weekdayPricing`、`saturdayPricing`、`sundayPricing`。
     * 場地獨立費率使用可選欄位 `courtPricing`（以場地名稱為 key，存放該場地的平日、週六、週日 24 小時費率）；未設專屬費率時自動退回使用球場預設費率，向下相容舊資料。
   * `walletTransactions`（金卡儲值）：一筆交易一份文件。欄位 `userId`、`date`（`YYYY-MM-DD`）、`amount`（非零整數，正＝加值、負＝扣款）、`category`（`'topup'` 加值儲值金／`'venue'` 球場／`'meal'` 餐費／`'other'` 其他；加值＋可選 topup（預設）／餐費／其他，扣款－可選 venue／meal（預設）／other，球場只有扣款才有）、`note`、`eventDate?`（自動扣款／退回才有，對應 events Document ID）、`createdBy`、`createdAt`（毫秒數）。餘額＝該使用者所有 `amount` 加總（`getWalletBalance`，不存快取），允許負數。球友只監聽自己的（`where('userId','==',自己)`），管理員監聽全部。
-    * 場次扣款交易 ID：第 1 次 `${eventDate}_${userId}`，同場再次扣款為 `${eventDate}_${userId}_${n}`；退回交易 ID 為 `${walletTxId}_refund`（重複送出不會多筆）。交易與 `events` 一律用 `writeBatch` 一起寫入（`commitEvent`）。
+    * 場次扣款交易另存 `eventId`（舊交易沒有，退回讀 `eventId || eventDate`）。交易 ID：第 1 次 `${eventId}_${userId}`，同團再次扣款為 `${eventId}_${userId}_${n}`；退回交易 ID 為 `${walletTxId}_refund`（重複送出不會多筆）。交易與 `events` 一律用 `writeBatch` 一起寫入（`commitEvent`）。
   * `events`：
-    * Document ID 為日期字串（`YYYY-MM-DD`），一天只有一場；同一天已有包場就不能開臨打團，反之亦然（`handleBecomeHost` 會擋下並提示）。
+    * 一天可有多個團。每個團（`isBooked: true`）一份文件，新團用隨機 Document ID；另有一個公開的「報名池」（`isBooked` 不為 true，新文件 ID 為 `pool_YYYY-MM-DD`）。
+    * 日期欄位 `date`（`YYYY-MM-DD`）。舊文件 ID 就是日期、沒有 `date`：**一律用 `getEventDate(id, data)`，不可把 ID 當日期**。
+    * `isPrivate?: boolean`：沒有此欄位視為公開。
+    * 報名、取消、編輯、刪除、付款一律以團 ID 操作。更新團用 `update`（`commitEvent`），避免對已刪除的團寫出殘缺文件。
+    * 共用邏輯在 `app/lib/events.ts`（`getTeams`、`getPool`、`canSeeEvent`、`planRelease`、`buildRefund`），解散團用 `app/lib/releaseTeam.ts`，不要另寫一份。
     * `eventType?: 'rental' | 'dropIn'`：沒有此欄位（或為 null）的舊資料一律視為包場（`getEventType(event)`）。
     * 臨打團欄位：`dropInPrice?: number`（每人單價）、`dropInStart?: string`、`dropInEnd?: string`（`"HH:mm"`，30 分鐘間隔；新資料結束午夜存 `"24:00"`，舊／其他寫法 `"00:00"` 顯示時也視為 24:00）。臨打團不寫 `hostCourtsInfo`（為 `[]`）、`timeInfo`、`hourCosts`，`totalPrice` 為 0，仍寫入 `venue` 快照（球場不是臨打團專屬）。
     * 包含 `players`、`hostCourtsInfo`、`venue`、`hostNote`（本團專屬備註，如教練課）、`totalPrice`、`hourCosts` 等欄位。
@@ -49,6 +53,17 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   * 不可在元件主體直接呼叫 `setState`，事件綁定必須使用箭頭函式 `() => setState(...)`。
 
 ## 3. 業務邏輯與 UI/UX 規格
+* **登入**：一律要登入（`/calendar` 未登入導回首頁）。點頭像即登入；管理員另需 PIN（`ADMIN_PIN`），通過後記在 `localStorage`（`ADMIN_PIN_KEY`），`/admin` 只給通過 PIN 的管理員。
+* **一天多團**：
+  * 月曆同一天多團時，每團一個圓框（時段／球場／人數，依開始時間，全部顯示，格子高度自動拉長）；只有 1 團維持原版面。
+  * 當日面板上方為團的切換列＋「💬 報名池」＋「＋ 再開一團」。
+  * 當天第一個公開團開團時接收報名池的人；之後的團與私人團從零開始。
+  * 連續報名：當天 1 團就加入、0 團進報名池、多團略過並提示。
+  * 取消訂場：公開團的人退回報名池；私人團直接刪除。兩者儲值扣款都退回。
+* **🔒 私人團**：
+  * 只有管理員、開團人、報名者看得到；畫面上的月曆、人數、對帳單一律用 `visibleEvents`（`canSeeEvent`）計算。
+  * 只有開團人與管理員可切換鎖頭。開團人在自己的私人團可加人、移除人。
+  * **這只是畫面上的隱藏**：本專案沒有 Firebase Auth 與安全規則（使用者決定，球友都是熟人），不可宣稱有後端權限保護。
 * **管理員（Admin）代管權限**：管理員判斷為 `currentFullUser.isAdmin === true`（星花與威廷權限完全相同，含 ⚙️ 後台入口）。只要登入者具備管理員權限，即便不是該場次的主揪（`host`），仍可執行代報名（含選擇報名人數 `count`）、代取消任何球友報名、代切換任何球友的付款狀態（`hasPaid`）以及調整球友打球時段（`playRange`）。主揪（該場次 `host`）同樣可調整球友打球時段；一般球友看不到時段選單。
 * **後台場地與費率設定（`app/admin/page.tsx`）**：
   * 採用「場地名稱＋24 小時費率」綁定的群組卡片（`pricingGroups`），可透過「＋」按鈕新增多組不同價格的場地。
@@ -81,7 +96,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 * **金卡（儲值）付款**：
   * 只有「包場、主揪是管理員、該球友不是互免」才可「儲值扣除」；主揪非管理員時按鈕灰色，點擊提示「主揪非管理員，無法使用儲值」，只能「另付」。臨打團完全不顯示付款與金卡按鈕。
   * 儲值扣除（`handleWalletPay`）先跳確認（本次扣款／目前餘額／扣款後餘額），餘額不足仍可扣；寫入 `payMethod: 'wallet'`、`hasPaid: true`。「另付」與對帳單「核銷」只寫 `payMethod: 'other'`，不碰金卡。
-  * 切回未付（`handleTogglePayment`）若原為 `wallet`，自動新增正數退回交易（不刪原交易）。`handleCancelHost`、`handleCancel`（含最後一位）、`handleAdminRemovePlayer` 都必須先對儲值付款的球友退款（`commitEvent`）。
+  * 切回未付（`handleTogglePayment`）若原為 `wallet`，自動新增正數退回交易（不刪原交易）。解散團（`releaseTeam`：取消訂場、公開團最後一位取消、後台清理）、`handleCancel`、`handleAdminRemovePlayer` 都必須先對儲值付款的球友退款（`commitEvent`）。
   * 扣款後應繳金額改變，只顯示「⚠️ 金額已變動（已扣 $X）」，不自動補扣／補退。
   * 權限：球友只能對自己新增交易；管理員可對任何人新增。管理員可編輯任何交易；球友只能編輯／刪除自己手動新增（`createdBy` 為自己且無 `eventDate`）的交易；有 `eventDate` 的自動交易任何人都不能手動刪（靠切回未付退回）。金額由「加值／扣儲值金」按鈕決定正負，輸入須為大於 0 的整數。
   * 個人儀表板預設開「💳 金卡」分頁（`profileTab` 為 `'wallet' | 'settings' | 'ledger'`）：餘額、加值／扣儲值金表單、交易紀錄（日期／金額／類別／備註）。球友自己看：加值綠、扣款紅；管理員檢視**其他球友**時顏色相反（加值紅、扣款綠）。管理員另有球友選擇器與全體餘額列表（負數排前面）。

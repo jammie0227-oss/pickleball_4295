@@ -3,6 +3,7 @@ import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { collection, onSnapshot, addDoc } from 'firebase/firestore';
 import { db } from './firebase';
+import { ADMIN_PIN, ADMIN_PIN_KEY } from './lib/events';
 
 // 系統內建的可愛動物圖庫 (你可以隨時新增)
 const ANIMAL_OPTIONS = [
@@ -80,6 +81,12 @@ export default function Home() {
 
   // 3. 登入邏輯：點擊頭像後，把資料存進瀏覽器，然後前往日曆
   const handleLogin = (user: any) => {
+    if (user.isAdmin === true) {
+      const pin = window.prompt('管理員請輸入 PIN 碼');
+      if (pin === null) return;
+      if (pin.trim() !== ADMIN_PIN) return alert('PIN 碼錯誤');
+      localStorage.setItem(ADMIN_PIN_KEY, user.id);
+    }
     localStorage.setItem('pickleball_user', JSON.stringify(user));
     router.push('/calendar');
   };

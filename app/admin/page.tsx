@@ -3,6 +3,30 @@ import Link from 'next/link';
 import { useState, useEffect } from 'react';
 import { collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
+import { useRouter } from 'next/navigation';
+import { ADMIN_PIN_KEY, getEventDate, type EventMap } from '../lib/events';
+import { releaseTeam } from '../lib/releaseTeam';
+
+const readEvents = async (): Promise<EventMap> => {
+  const events: EventMap = {};
+  (await getDocs(collection(db, 'events'))).forEach(d => { events[d.id] = d.data(); });
+  return events;
+};
+
+// 移除球友後套用到單一文件：團的開團人不在了、或公開團沒人了就解散；空的報名池刪除
+const applyRemoval = async (events: EventMap, id: string, players: any[], hostRemoved: boolean) => {
+  const event = events[id];
+  if (event.isBooked && (hostRemoved || (players.length === 0 && !event.isPrivate))) {
+    const actorId = localStorage.getItem(ADMIN_PIN_KEY) || '';
+    await releaseTeam(events, id, actorId, players);
+  } else if (!event.isBooked && players.length === 0) {
+    await deleteDoc(doc(db, 'events', id));
+    delete events[id];
+  } else {
+    await updateDoc(doc(db, 'events', id), { players });
+    events[id] = { ...event, players };
+  }
+};
 
 type HourPricing = { isOpen: boolean; price: number };
 type CourtPricing = { weekdayPricing: HourPricing[]; saturdayPricing: HourPricing[]; sundayPricing: HourPricing[] };
@@ -63,6 +87,15 @@ export default function AdminPage() {
   const [parkingNote, setParkingNote] = useState('');
   const [bookingNote, setBookingNote] = useState('');
   const [pricingGroups, setPricingGroups] = useState<PricingGroup[]>([createPricingGroup()]);
+
+  const router = useRouter();
+
+  // 只有通過 PIN 的管理員能進後台
+  useEffect(() => {
+    if (allUsers.length === 0) return;
+    const pinId = localStorage.getItem(ADMIN_PIN_KEY);
+    if (!allUsers.some(u => u.id === pinId && u.isAdmin === true)) router.replace('/');
+  }, [allUsers, router]);
 
   useEffect(() => {
     const unsubVenues = onSnapshot(collection(db, 'venues'), (snapshot) => {
@@ -248,77 +281,24 @@ export default function AdminPage() {
       await deleteDoc(doc(db, 'users', id));
 
       // 2. 啟動自動清道夫：抓出所有活動
-      const eventsSnapshot = await getDocs(collection(db, 'events'));
+      const events = await readEvents();
       const todayObj = new Date();
       todayObj.setHours(0, 0, 0, 0);
 
-      const updatePromises: Promise<void>[] = [];
-
-      eventsSnapshot.forEach((eventDoc) => {
-        const eventDateStr = eventDoc.id; 
-        const eventDateObj = new Date(eventDateStr);
+      for (const eventId of Object.keys(events)) {
+        const event = events[eventId];
+        if (!event) continue;
+        const eventDateObj = new Date(getEventDate(eventId, event));
         eventDateObj.setHours(0, 0, 0, 0);
 
         // 💡 只有「未來或今天」的活動才處理，過去的保留
-        if (eventDateObj >= todayObj) {
-          const eventData = eventDoc.data();
-          let needsUpdate = false;
-          
-          let newPlayers = eventData.players || [];
-          let newIsBooked = eventData.isBooked;
-          let newHost = eventData.host;
-          let newTimeInfo = eventData.timeInfo;
-          let newHostCourtsInfo = eventData.hostCourtsInfo;
-          let newTotalPrice = eventData.totalPrice;
-          let newVenue = eventData.venue;
+        if (!(eventDateObj >= todayObj)) continue;
+        const players = event.players || [];
+        const hostRemoved = Boolean(event.isBooked) && event.host?.id === id;
+        if (!hostRemoved && !players.some((p: any) => p.id === id)) continue;
+        await applyRemoval(events, eventId, players.filter((p: any) => p.id !== id), hostRemoved);
+      }
 
-          // 狀況A：如果他是這場的主揪，整場退掉恢復成「揪團中」
-          if (eventData.isBooked && eventData.host?.id === id) {
-            newIsBooked = false;
-            newHost = null;
-            newTimeInfo = null;
-            newHostCourtsInfo = [];
-            newTotalPrice = 0;
-            newVenue = null;
-            needsUpdate = true;
-          }
-
-          // 狀況B：如果他在報名名單裡，把他移除
-          if (newPlayers.some((p: any) => p.id === id)) {
-            newPlayers = newPlayers.filter((p: any) => p.id !== id);
-            needsUpdate = true;
-          }
-
-          // 狀況C：如果把他移除後，名單變成 0 個人了，連帶把場地退掉
-          if (newPlayers.length === 0 && newIsBooked) {
-            newIsBooked = false;
-            newHost = null;
-            newTimeInfo = null;
-            newHostCourtsInfo = [];
-            newTotalPrice = 0;
-            newVenue = null;
-            needsUpdate = true;
-          }
-
-          // 如果有任何更動，就把更新任務推入排程
-          if (needsUpdate) {
-            updatePromises.push(
-              updateDoc(doc(db, 'events', eventDateStr), {
-                players: newPlayers,
-                isBooked: newIsBooked,
-                host: newHost,
-                timeInfo: newTimeInfo,
-                hostCourtsInfo: newHostCourtsInfo,
-                totalPrice: newTotalPrice,
-                venue: newVenue
-              })
-            );
-          }
-        }
-      });
-
-      // 3. 一口氣執行所有日曆的更新
-      await Promise.all(updatePromises);
       alert('成員與相關未來報名紀錄已成功刪除！');
     }
   };
@@ -489,61 +469,22 @@ export default function AdminPage() {
               <button 
                 onClick={async () => {
                   if (confirm('確定要掃描並清除所有日曆中的幽靈報名紀錄嗎？')) {
-                    const eventsSnapshot = await getDocs(collection(db, 'events'));
+                    const events = await readEvents();
                     const validUserIds = new Set(allUsers.map(u => u.id));
                     let cleanedCount = 0;
 
-                    const promises: Promise<void>[] = [];
-                    eventsSnapshot.forEach(eventDoc => {
-                      const data = eventDoc.data();
+                    for (const eventId of Object.keys(events)) {
+                      const data = events[eventId];
+                      if (!data) continue;
                       const players = data.players || [];
                       // 過濾掉不屬於現存 validUserIds 的球員
                       const filteredPlayers = players.filter((p: any) => validUserIds.has(p.id));
+                      if (filteredPlayers.length === players.length) continue;
+                      cleanedCount++;
+                      const hostRemoved = Boolean(data.isBooked && data.host && !validUserIds.has(data.host.id));
+                      await applyRemoval(events, eventId, filteredPlayers, hostRemoved);
+                    }
 
-                      if (filteredPlayers.length !== players.length) {
-                        cleanedCount++;
-                        let newIsBooked = data.isBooked;
-                        let newHost = data.host;
-                        let newTimeInfo = data.timeInfo;
-                        let newHostCourtsInfo = data.hostCourtsInfo;
-                        let newTotalPrice = data.totalPrice;
-                        let newVenue = data.venue;
-
-                        // 如果主揪剛好是被刪除的人，順便拔除主揪資格
-                        if (data.host && !validUserIds.has(data.host.id)) {
-                          newIsBooked = false;
-                          newHost = null;
-                          newTimeInfo = null;
-                          newHostCourtsInfo = [];
-                          newTotalPrice = 0;
-                          newVenue = null;
-                        }
-
-                        // 如果過濾後沒人了，順便重置
-                        if (filteredPlayers.length === 0) {
-                          newIsBooked = false;
-                          newHost = null;
-                          newTimeInfo = null;
-                          newHostCourtsInfo = [];
-                          newTotalPrice = 0;
-                          newVenue = null;
-                        }
-
-                        promises.push(
-                          updateDoc(doc(db, 'events', eventDoc.id), {
-                            players: filteredPlayers,
-                            isBooked: newIsBooked,
-                            host: newHost,
-                            timeInfo: newTimeInfo,
-                            hostCourtsInfo: newHostCourtsInfo,
-                            totalPrice: newTotalPrice,
-                            venue: newVenue
-                          })
-                        );
-                      }
-                    });
-
-                    await Promise.all(promises);
                     alert(`清理完成！已自動修正 ${cleanedCount} 個日曆活動的殘留紀錄。`);
                   }
                 }}

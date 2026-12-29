@@ -4,6 +4,8 @@ import { useState, useEffect, useRef } from 'react';
 import { collection, doc, onSnapshot, setDoc, updateDoc, getDocs, query, where, writeBatch, deleteDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useRouter } from 'next/navigation';
+import { ADMIN_PIN_KEY, buildRefund, canSeeEvent, getEventDate, getPool, getStartMinutes, getTeams, stripPayment, type EventMap } from '../lib/events';
+import { releaseTeam } from '../lib/releaseTeam';
 
 const ANIMAL_OPTIONS = [
   // 🐾 動物與海洋世界
@@ -124,6 +126,17 @@ const fmtClock = (t: unknown, isEnd = false): string => {
 };
 const fmtClockCompact = (t: unknown, isEnd = false) => fmtClock(t, isEnd).replace(/:00$/, '');
 
+// 團的時段短標籤（多團時用來辨識）
+const teamTimeLabel = (event: any): string => {
+  if (getEventType(event) === 'dropIn') {
+    return typeof event?.dropInStart === 'string' && typeof event?.dropInEnd === 'string'
+      ? `${fmtClockCompact(event.dropInStart)}-${fmtClockCompact(event.dropInEnd, true)}`
+      : '';
+  }
+  const range = getOverallRange(event);
+  return range ? fmtRange(range) : '';
+};
+
 // 依每位球友實際打球時段，逐小時分攤場地費
 const getFeeInfo = (event: any) => {
   const courts = Array.isArray(event?.hostCourtsInfo) ? event.hostCourtsInfo : [];
@@ -207,12 +220,6 @@ const keepPlayerFields = (prev: any) => ({
   playRange: prev?.playRange ?? null,
 });
 
-// 切回未付：清掉四個付款欄位
-const stripPayment = (p: any) => {
-  const { payMethod, walletTxId, paidAmount, ...rest } = p || {};
-  return { ...rest, hasPaid: false };
-};
-
 type WalletCategory = 'topup' | 'venue' | 'meal' | 'other';
 const WALLET_CATEGORY_LABEL: Record<WalletCategory, string> = { topup: '加值儲值金', venue: '球場', meal: '餐費', other: '其他' };
 // 加值（＋）預設「加值儲值金」；扣款（－）預設「餐費」；球場只有扣款（－）才有
@@ -220,6 +227,16 @@ const WALLET_CATEGORIES_IN: WalletCategory[] = ['topup', 'meal', 'other'];
 const WALLET_CATEGORIES_OUT: WalletCategory[] = ['venue', 'meal', 'other'];
 const walletDefaultCategory = (direction: 'in' | 'out'): WalletCategory => (direction === 'in' ? 'topup' : 'meal');
 const fmtMoney = (n: number) => (n < 0 ? `-$${Math.abs(n)}` : `$${n}`);
+
+// 線條鎖頭：預設上鎖，open 為開鎖
+function LockIcon({ open = false, className = '' }: { open?: boolean; className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" aria-label={open ? '公開' : '私人'} className={`inline-block shrink-0 align-[-0.125em] w-[1em] h-[1em] ${className}`}>
+      <rect x="5" y="11" width="14" height="10" rx="2" />
+      <path d={open ? 'M8 11V7a4 4 0 0 1 7.5-2' : 'M8 11V7a4 4 0 0 1 8 0v4'} />
+    </svg>
+  );
+}
 
 export default function CalendarPage() {
   const router = useRouter();
@@ -243,55 +260,57 @@ export default function CalendarPage() {
   const [adminSignupTarget, setAdminSignupTarget] = useState<string>('');
   const [adminSignupCount, setAdminSignupCount] = useState(1);
 
-  // ✨ 2. 多天報名的送出函式 (放在 handleBecomeHost 的上方或附近即可)
+  // ✨ 2. 多天報名：當天只有一團就加入那團，沒有團進報名池，多團略過（請點日期選團）
   const handleMultiSubmit = async () => {
     if (multiSelectedDates.length === 0) return;
-    const updatePromises = multiSelectedDates.map(dateStr => {
-      const docRef = doc(db, 'events', dateStr);
-      const eventData = monthData[dateStr] || { players: [] };
-      
-      // 濾掉自己舊的紀錄，換上新的人數
-      const prevRecord = (eventData.players || []).find((p: any) => p.id === currentUser.id);
-      const updatedPlayers = (eventData.players || []).filter((p: any) => p.id !== currentUser.id);
+    const skipped: string[] = [];
+    const writes: Promise<void>[] = [];
+    multiSelectedDates.forEach(dateStr => {
+      const teams = getTeams(visibleEvents, dateStr)
+        .filter(t => !t.data.isPrivate || (t.data.players || []).some((p: any) => p.id === currentUser.id) || t.data.host?.id === currentUser.id);
+      if (teams.length > 1) { skipped.push(dateStr); return; }
+      const target = teams[0] || getPool(eventsById, dateStr);
+      const players = target.data.players || [];
+      const prevRecord = players.find((p: any) => p.id === currentUser.id);
+      const updatedPlayers = players.filter((p: any) => p.id !== currentUser.id);
       updatedPlayers.push({ ...currentFullUser, count: multiSelectCount, ...keepPlayerFields(prevRecord) });
-      
-      return setDoc(docRef, { players: updatedPlayers }, { merge: true });
+      writes.push(commitEvent(target.id, { players: updatedPlayers }));
     });
 
-    await Promise.all(updatePromises);
-    alert(`✅ 成功報名了 ${multiSelectedDates.length} 個場次！`);
+    await Promise.all(writes);
+    const skippedMsg = skipped.length > 0 ? `\n\n以下日期有多個團，未自動報名，請點日期選團：\n${skipped.sort().join('、')}` : '';
+    alert(`✅ 成功報名了 ${writes.length} 個場次！${skippedMsg}`);
     setIsMultiSelectMode(false);
     setMultiSelectedDates([]);
     setMultiSelectCount(1);
   };
   
-  // ✨ 管理員專屬：幫別人報名（任何日期，包括已過期）
+  // ✨ 管理員（任何團）／開團人（自己的私人團）：幫別人報名
   const handleAdminSignup = async (targetUserId: string, count: number) => {
     if (!selectedDateStr || !targetUserId) return;
     const targetUser = allUsers.find(u => u.id === targetUserId);
     if (!targetUser) return;
-    const docRef = doc(db, 'events', selectedDateStr);
-      // ✨ 加上問號 ?. 和 || []，確保無論如何 currentPlayers 絕對是個陣列
-    const currentPlayers = monthData[selectedDateStr]?.players || [];
+      // ✨ 加上 || []，確保無論如何 currentPlayers 絕對是個陣列
+    const currentPlayers = selectedDayData.players || [];
     const prevRecord = currentPlayers.find((p: any) => p.id === targetUserId);
     const updatedPlayers = currentPlayers.filter((p: any) => p.id !== targetUserId);
     updatedPlayers.push({ ...targetUser, count, ...keepPlayerFields(prevRecord) });
-    await setDoc(docRef, { players: updatedPlayers }, { merge: true });
+    await commitEvent(activeEventId, { players: updatedPlayers });
     alert(`✅ 已成功幫 ${targetUser.name} 報名！`);
   };
 
-  // ✨ 管理員專屬：強制幫別人取消報名
-  const handleAdminRemovePlayer = async (dateStr: string, playerToRemove: any) => {
-    if (!confirm(`【管理員權限】\n確定要強制取消「${playerToRemove.name}」的報名嗎？`)) return;
+  // ✨ 強制幫別人取消報名
+  const handleAdminRemovePlayer = async (eventId: string, playerToRemove: any) => {
+    if (!confirm(`確定要移除「${playerToRemove.name}」的報名嗎？`)) return;
     
-    const eventData = monthData[dateStr];
+    const eventData = eventsById[eventId];
     if (!eventData) return;
 
     // 濾掉這個人，保留其他人
     const updatedPlayers = (eventData.players || []).filter((p: any) => p.id !== playerToRemove.id);
     
     // 更新回資料庫（儲值付款的球友一併退回）
-    await commitEvent(dateStr, { players: updatedPlayers }, [playerToRemove]);
+    await commitEvent(eventId, { players: updatedPlayers }, [playerToRemove]);
     alert(`✅ 已成功取消 ${playerToRemove.name} 的報名！`);
   };
 
@@ -299,6 +318,7 @@ export default function CalendarPage() {
   const handleLogout = () => {
     if (confirm('確定要登出並切換帳號嗎？')) {
       localStorage.removeItem('pickleball_user'); // 刪除記憶
+      localStorage.removeItem(ADMIN_PIN_KEY);
       router.push('/'); // 導回首頁
     }
   };
@@ -306,7 +326,8 @@ export default function CalendarPage() {
   useEffect(() => {
     const storedUser = localStorage.getItem('pickleball_user');
     if (storedUser) setCurrentUser(JSON.parse(storedUser));
-  }, []);
+    else router.replace('/'); // 一律要登入
+  }, [router]);
 
   const todayObj = new Date();
   todayObj.setHours(0, 0, 0, 0); 
@@ -314,7 +335,10 @@ export default function CalendarPage() {
   const [viewYear, setViewYear] = useState(todayObj.getFullYear());
   const [viewMonth, setViewMonth] = useState(todayObj.getMonth());
   const [selectedDateStr, setSelectedDateStr] = useState<string | null>(null);
-  const [monthData, setMonthData] = useState<Record<string, any>>({});
+  const [eventsById, setEventsById] = useState<EventMap>({});
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null); // 團 ID、'pool' 或 null（預設）
+  const [isEditingHost, setIsEditingHost] = useState(false); // false＝開新團
+  const [hostIsPrivate, setHostIsPrivate] = useState(false);
   
   const [venues, setVenues] = useState<any[]>([]);
   const [expandedVenueId, setExpandedVenueId] = useState<string | null>(null);
@@ -348,18 +372,10 @@ export default function CalendarPage() {
   const handlePrevMonth = () => { if (viewMonth === 0) { setViewMonth(11); setViewYear(viewYear - 1); } else { setViewMonth(viewMonth - 1); } };
   const handleNextMonth = () => { if (viewMonth === 11) { setViewMonth(0); setViewYear(viewYear + 1); } else { setViewMonth(viewMonth + 1); } };
   useEffect(() => {
-    if (selectedDateStr) {
-      const dayData = monthData[selectedDateStr] || {};
-      setHostNote(dayData.hostNote || '');
-    } else {
-      setHostNote('');
-    }
-  }, [selectedDateStr, monthData]);
-  useEffect(() => {
     const unsubEvents = onSnapshot(collection(db, 'events'), (snapshot) => {
-      const newData: Record<string, any> = {};
+      const newData: EventMap = {};
       snapshot.forEach(doc => { newData[doc.id] = doc.data(); });
-      setMonthData(newData);
+      setEventsById(newData);
     });
     const unsubVenues = onSnapshot(collection(db, 'venues'), (snapshot) => {
       const loadedVenues: any[] = [];
@@ -397,6 +413,13 @@ export default function CalendarPage() {
     return () => unsub();
   }, [meId, meIsAdmin]);
 
+  // 管理員的舊登入紀錄沒通過 PIN：回首頁重新登入
+  useEffect(() => {
+    if (!meId || !meIsAdmin || localStorage.getItem(ADMIN_PIN_KEY) === meId) return;
+    localStorage.removeItem('pickleball_user');
+    router.replace('/');
+  }, [meId, meIsAdmin, router]);
+
   // ✨ 精準計價引擎：支援跨夜加總
   useEffect(() => {
     const venue = venues.find(v => v.id === hostVenue);
@@ -416,11 +439,23 @@ export default function CalendarPage() {
   // 管理員：users 文件上 isAdmin === true（星花、威廷），不再依頭像判斷
   const isAdmin = currentFullUser?.isAdmin === true;
 
-  const selectedDayData = selectedDateStr ? (monthData[selectedDateStr] || { players: [] }) : { players: [] };
+  // 畫面上的一切（月曆、人數、對帳單）只用看得到的團，私人團不外洩
+  const visibleEvents: EventMap = Object.fromEntries(
+    Object.entries(eventsById).filter(([, data]) => canSeeEvent(data, currentUser.id, isAdmin))
+  );
+  const dayTeams = selectedDateStr ? getTeams(visibleEvents, selectedDateStr) : [];
+  const dayPool = getPool(eventsById, selectedDateStr || '');
+  const defaultTeam = dayTeams.find(t => (t.data.players || []).some((p: any) => p.id === currentUser.id)) || dayTeams[0];
+  const activeTeam = selectedEventId === 'pool' ? undefined : dayTeams.find(t => t.id === selectedEventId) || defaultTeam;
+  const activeEventId = activeTeam?.id || dayPool.id;
+  const selectedDayData: any = activeTeam?.data || dayPool.data;
   const selectedEventType = getEventType(selectedDayData);
   const isDropInSelected = Boolean(selectedDayData.isBooked) && selectedEventType === 'dropIn';
-  // 同一天只能有一種類型：已有開團時，另一種類型不可選
-  const existingEventType: EventType | null = selectedDayData.isBooked ? selectedEventType : null;
+  const isHostSelected = Boolean(selectedDayData.isBooked) && selectedDayData.host?.id === currentUser.id;
+  const isPrivateSelected = Boolean(selectedDayData.isBooked && selectedDayData.isPrivate);
+  const canManageLock = Boolean(selectedDayData.isBooked) && (isAdmin || isHostSelected);
+  const canManageMembers = isAdmin || (isHostSelected && isPrivateSelected);
+  const isCreatingTeam = isSettingHost && !isEditingHost;
   const hasSignedUpSelected = (selectedDayData.players || []).some((user: any) => user.id === currentUser.id);
   const isPastSelected = selectedDateStr ? new Date(selectedDateStr) < todayObj : false;
   const selectedTotalPlayers = (selectedDayData.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0);
@@ -436,65 +471,63 @@ export default function CalendarPage() {
   const getWalletBalance = (userId: string) =>
     (walletTxs || []).reduce((sum: number, t: any) => (t.userId === userId ? sum + (Number(t.amount) || 0) : sum), 0);
 
-  // 儲值付款的球友要退回時，產生一筆正數退回交易（文件 ID 由扣款交易衍生，重複送出不會多筆）
-  const buildRefund = (dateStr: string, p: any) => {
-    if (p?.payMethod !== 'wallet' || typeof p?.walletTxId !== 'string' || p.walletTxId === '') return null;
-    const original = (walletTxs || []).find((t: any) => t.id === p.walletTxId);
-    const amt = Number(p.paidAmount) || Math.abs(Number(original?.amount) || 0);
-    if (!(amt > 0)) return null;
-    return {
-      id: `${p.walletTxId}_refund`,
-      data: { userId: p.id, date: formatDate(new Date()), amount: amt, category: 'venue' as WalletCategory, note: `退回 ${dateStr} 球場費`, eventDate: dateStr, createdBy: currentUser.id, createdAt: Date.now() },
-    };
-  };
-
-  // 同時寫入退回交易與場次資料（writeBatch，避免只成功一半）
-  const commitEvent = async (dateStr: string, eventFields: any, refundFor: any[] = []) => {
+  // 同時寫入退回交易與團資料（writeBatch，避免只成功一半）
+  // 團用 update：團若剛被刪除就失敗，不會寫出殘缺文件；報名池不存在時才建立
+  const commitEvent = async (eventId: string, eventFields: any, refundFor: any[] = []) => {
+    const event = eventsById[eventId];
+    const date = getEventDate(eventId, event) || selectedDateStr || '';
     const batch = writeBatch(db);
     (refundFor || []).forEach((p: any) => {
-      const r = buildRefund(dateStr, p);
+      const original = (walletTxs || []).find((t: any) => t.id === p?.walletTxId);
+      const r = buildRefund(eventId, date, p, currentUser.id, Number(original?.amount) || 0);
       if (r) batch.set(doc(db, 'walletTransactions', r.id), r.data);
     });
-    batch.set(doc(db, 'events', dateStr), eventFields, { merge: true });
+    if (event?.isBooked) batch.update(doc(db, 'events', eventId), eventFields);
+    else batch.set(doc(db, 'events', eventId), { date, ...eventFields }, { merge: true });
     await batch.commit();
   };
 
   const handleSignup = async (count: number) => {
     if (!selectedDateStr) return;
-    const docRef = doc(db, 'events', selectedDateStr);
     const updatedPlayers = (selectedDayData.players || []).filter((p: any) => p.id !== currentUser.id);
     const prevRecord = (selectedDayData.players || []).find((p: any) => p.id === currentUser.id);
     updatedPlayers.push({ ...currentFullUser, count, ...keepPlayerFields(prevRecord) });
-    await setDoc(docRef, { players: updatedPlayers }, { merge: true });
+    await commitEvent(activeEventId, { players: updatedPlayers });
   };
 
   const handleCancel = async () => {
     if (!selectedDateStr) return;
     const prevRecord = (selectedDayData.players || []).find((p: any) => p.id === currentUser.id);
     const updatedPlayers = (selectedDayData.players || []).filter((p: any) => p.id !== currentUser.id);
-    // 退款一定要先於清除主揪／球場（同一個 batch）
-    if (updatedPlayers.length === 0) await commitEvent(selectedDateStr, { players: updatedPlayers, isBooked: false, host: null }, [prevRecord]);
-    else await commitEvent(selectedDateStr, { players: updatedPlayers }, [prevRecord]);
+    if (isPrivateSelected) {
+      // 私人團：沒人報名也保留（要解散請用「取消訂場」）
+      if (!isAdmin && !isHostSelected && !confirm('這是私人團，取消後你就看不到這一團了。確定嗎？')) return;
+    } else if (selectedDayData.isBooked && updatedPlayers.length === 0) {
+      if (!confirm('你是最後一位，取消後這一團會解散。確定嗎？')) return;
+      // 退款與刪除同一個 batch
+      await releaseTeam({ ...eventsById }, activeEventId, currentUser.id, []);
+      return;
+    }
+    await commitEvent(activeEventId, { players: updatedPlayers }, [prevRecord]);
   };
 
   const handleMinus = () => { if (myCount <= 1) handleCancel(); else handleSignup(myCount - 1); };
   const handlePlus = () => { handleSignup(myCount + 1); };
 
   // 切換付款：另付／核銷 → payMethod 'other'；切回未付時，儲值付款的自動退回
-  const handleTogglePayment = async (dateStr: string, playerId: string, currentPaidStatus: boolean) => {
-    if (!dateStr) return;
-    const event = monthData[dateStr];
+  const handleTogglePayment = async (eventId: string, playerId: string, currentPaidStatus: boolean) => {
+    const event = eventsById[eventId];
     if (!event) return;
     const target = (event.players || []).find((p: any) => p.id === playerId);
     if (!target) return;
-    const key = `${dateStr}_${playerId}`;
+    const key = `${eventId}_${playerId}`;
     if (busyRef.current.has(key)) return;
     busyRef.current.add(key);
     try {
       let refundFor: any[] = [];
       let updatedPlayers;
       if (currentPaidStatus) {
-        const refund = buildRefund(dateStr, target);
+        const refund = buildRefund(eventId, getEventDate(eventId, event), target, currentUser.id);
         if (refund && !confirm(`此筆為儲值扣除，切回未付會退回 $${refund.data.amount} 到金卡。確定嗎？`)) return;
         if (refund) refundFor = [target];
         updatedPlayers = (event.players || []).map((p: any) => p.id === playerId ? stripPayment(p) : p);
@@ -503,20 +536,21 @@ export default function CalendarPage() {
           p.id === playerId ? { ...p, hasPaid: true, payMethod: 'other' } : p
         );
       }
-      await commitEvent(dateStr, { players: updatedPlayers }, refundFor);
+      await commitEvent(eventId, { players: updatedPlayers }, refundFor);
     } finally {
       busyRef.current.delete(key);
     }
   };
 
   // 儲值扣除：只限包場、主揪是管理員、該球友不是互免的管理員；餘額不足仍可扣（可變負數）
-  const handleWalletPay = async (dateStr: string, playerId: string) => {
-    const event = monthData[dateStr];
+  const handleWalletPay = async (eventId: string, playerId: string) => {
+    const event = eventsById[eventId];
     if (!event) return;
     if (getEventType(event) !== 'rental' || !isUserAdmin(allUsers, event.host?.id)) return alert('主揪非管理員，無法使用儲值');
     const target = (event.players || []).find((p: any) => p.id === playerId);
     if (!target || isPlayerPaid(event, target, allUsers)) return;
-    const key = `${dateStr}_${playerId}`;
+    const dateStr = getEventDate(eventId, event);
+    const key = `${eventId}_${playerId}`;
     if (busyRef.current.has(key)) return;
     const amount = getFeeInfo(event).getPlayerFee(target);
     if (!(amount > 0)) return alert('此球友應繳金額為 0，無須扣款。');
@@ -525,17 +559,17 @@ export default function CalendarPage() {
     busyRef.current.add(key);
     try {
       // 同一場同一人可能多次扣款與退回：第 n 次扣款用不同文件 ID；連點則因 n 相同而只寫一筆
-      const n = (walletTxs || []).filter((t: any) => t.userId === playerId && t.eventDate === dateStr && Number(t.amount) < 0).length;
-      const txId = n === 0 ? `${dateStr}_${playerId}` : `${dateStr}_${playerId}_${n}`;
+      const n = (walletTxs || []).filter((t: any) => t.userId === playerId && (t.eventId || t.eventDate) === eventId && Number(t.amount) < 0).length;
+      const txId = n === 0 ? `${eventId}_${playerId}` : `${eventId}_${playerId}_${n}`;
       const updatedPlayers = (event.players || []).map((p: any) =>
         p.id === playerId ? { ...p, hasPaid: true, payMethod: 'wallet', walletTxId: txId, paidAmount: amount } : p
       );
       const batch = writeBatch(db);
       batch.set(doc(db, 'walletTransactions', txId), {
         userId: playerId, date: formatDate(new Date()), amount: -amount, category: 'venue' as WalletCategory,
-        note: `折抵 ${dateStr} 球場費`, eventDate: dateStr, createdBy: currentUser.id, createdAt: Date.now(),
+        note: `折抵 ${dateStr} 球場費`, eventId, eventDate: dateStr, createdBy: currentUser.id, createdAt: Date.now(),
       });
-      batch.set(doc(db, 'events', dateStr), { players: updatedPlayers }, { merge: true });
+      batch.update(doc(db, 'events', eventId), { players: updatedPlayers });
       await batch.commit();
     } finally {
       busyRef.current.delete(key);
@@ -585,14 +619,13 @@ export default function CalendarPage() {
     await deleteDoc(doc(db, 'walletTransactions', t.id));
   };
 
-  const handleChangePlayRange = async (dateStr: string, playerId: string, range: { start: number; end: number } | null) => {
-    if (!dateStr) return;
-    const event = monthData[dateStr];
+  const handleChangePlayRange = async (eventId: string, playerId: string, range: { start: number; end: number } | null) => {
+    const event = eventsById[eventId];
     if (!event) return;
     const updatedPlayers = (event.players || []).map((p: any) =>
       p.id === playerId ? { ...p, playRange: range, playHours: null } : p
     );
-    await setDoc(doc(db, 'events', dateStr), { players: updatedPlayers }, { merge: true });
+    await commitEvent(eventId, { players: updatedPlayers });
   };
 
   const handleCourtToggle = (courtName: string) => {
@@ -619,27 +652,17 @@ export default function CalendarPage() {
 
   const handleBecomeHost = async () => {
     if (!selectedDateStr) return;
-    const docRef = doc(db, 'events', selectedDateStr);
     const selectedVenueData = venues.find(v => v.id === hostVenue);
     const noteValue = typeof hostNote === 'string' ? hostNote.trim() : '';
-
-    // 一天只有一場：已有另一種類型就不能再開
-    const existing = monthData[selectedDateStr];
-    if (existing?.isBooked && getEventType(existing) !== hostMode) {
-      return alert(getEventType(existing) === 'rental'
-        ? '這天已經有包場，不能再開臨打團！請先取消原本的訂場。'
-        : '這天已經有臨打團，不能再開包場！請先取消原本的訂場。');
-    }
+    let fields: any;
 
     if (hostMode === 'dropIn') {
       if (!selectedVenueData) return alert('請先選擇球場！');
       const price = Number(dropInPriceInput);
       if (dropInPriceInput.trim() === '' || !Number.isFinite(price) || price < 0) return alert('請輸入每人單價！');
       if (dropInStart === dropInEnd) return alert('開始與結束時間不能相同！');
-      await setDoc(docRef, {
-        isBooked: true,
+      fields = {
         eventType: 'dropIn',
-        host: currentFullUser,
         dropInPrice: Math.round(price),
         dropInStart,
         dropInEnd,
@@ -647,40 +670,51 @@ export default function CalendarPage() {
         hostCourtsInfo: [],
         totalPrice: 0,
         hourCosts: null,
-        venue: selectedVenueData,
-        hostNote: noteValue
-      }, { merge: true });
-      setIsSettingHost(false);
-      return;
+      };
+    } else {
+      if (hostCourtsInfo.length === 0) return alert('請至少選擇一個場地！');
+      if (!selectedVenueData) return alert('請先選擇球場！');
+      const overall = getOverallRange({ hostCourtsInfo });
+      const minStart = overall ? overall.s : hostCourtsInfo[0].start;
+      const maxEndNorm = overall ? overall.e : hostCourtsInfo[0].end;
+      // timeInfo.end 跨夜時存為隔天的小時數（22-26 → 22-2）；剛好到午夜存 24
+      const maxEnd = maxEndNorm > 24 ? maxEndNorm - 24 : maxEndNorm;
+      fields = {
+        eventType: 'rental',
+        timeInfo: { start: minStart, end: maxEnd, hours: maxEndNorm - minStart },
+        hostCourtsInfo: hostCourtsInfo,
+        totalPrice: manualPrice ?? hostPrice,
+        hourCosts: computeHourCosts(selectedVenueData, selectedDateStr, hostCourtsInfo),
+        dropInPrice: null,
+        dropInStart: null,
+        dropInEnd: null,
+      };
     }
+    fields = { ...fields, date: selectedDateStr, isBooked: true, isPrivate: hostIsPrivate, venue: selectedVenueData, hostNote: noteValue };
 
-    if (hostCourtsInfo.length === 0) return alert('請至少選擇一個場地！');
-    if (!selectedVenueData) return alert('請先選擇球場！');
-    const overall = getOverallRange({ hostCourtsInfo });
-    const minStart = overall ? overall.s : hostCourtsInfo[0].start;
-    const maxEndNorm = overall ? overall.e : hostCourtsInfo[0].end;
-    // timeInfo.end 跨夜時存為隔天的小時數（22-26 → 22-2）；剛好到午夜存 24
-    const maxEnd = maxEndNorm > 24 ? maxEndNorm - 24 : maxEndNorm;
-
-    await setDoc(docRef, {
-      isBooked: true,
-      eventType: 'rental',
-      host: currentFullUser,
-      timeInfo: { start: minStart, end: maxEnd, hours: maxEndNorm - minStart },
-      hostCourtsInfo: hostCourtsInfo,
-      totalPrice: manualPrice ?? hostPrice,
-      hourCosts: computeHourCosts(selectedVenueData, selectedDateStr, hostCourtsInfo),
-      dropInPrice: null,
-      dropInStart: null,
-      dropInEnd: null,
-      venue: selectedVenueData,
-      hostNote: noteValue
-    }, { merge: true });
+    if (isEditingHost) {
+      if (!isHostSelected) return alert('這一團已不存在或你不是開團人');
+      await updateDoc(doc(db, 'events', activeEventId), fields);
+    } else {
+      const teamRef = doc(collection(db, 'events'));
+      // 當天第一個公開團接收報名池的人；之後的團與私人團從零開始
+      const absorb = !hostIsPrivate
+        && !getTeams(eventsById, selectedDateStr).some(t => !t.data.isPrivate)
+        && (dayPool.data.players || []).length > 0;
+      const batch = writeBatch(db);
+      batch.set(teamRef, { ...fields, host: currentFullUser, players: absorb ? dayPool.data.players : [] });
+      if (absorb) batch.delete(doc(db, 'events', dayPool.id));
+      await batch.commit();
+      setSelectedEventId(teamRef.id);
+    }
     setIsSettingHost(false);
   };
 
   // 開新團：重設表單（預設包場），並確保有選到球場
   const openNewHost = () => {
+    setIsEditingHost(false);
+    setHostIsPrivate(false);
+    setHostNote('');
     setManualPrice(null);
     setHostMode('rental');
     setDropInPriceInput('');
@@ -692,6 +726,9 @@ export default function CalendarPage() {
   };
 
   const openEditHost = () => {
+    setIsEditingHost(true);
+    setHostIsPrivate(Boolean(selectedDayData.isPrivate));
+    setHostNote(typeof selectedDayData.hostNote === 'string' ? selectedDayData.hostNote : '');
     // 已存的總額和預設費率試算不同＝主揪改過價，編輯時要保留
     const savedCosts = selectedDayData.hourCosts
       || computeHourCosts(selectedDayData.venue, selectedDateStr || '', selectedDayData.hostCourtsInfo || []);
@@ -717,13 +754,22 @@ export default function CalendarPage() {
   };
 
   const handleCancelHost = async () => {
-    if (!selectedDateStr) return;
-    if (!confirm('確定要取消訂場嗎？系統將恢復為「揪團中」狀態。')) return;
-    // 儲值付款的球友先退款，並清掉四個付款欄位
-    const walletPlayers = (selectedDayData.players || []).filter((p: any) => p.payMethod === 'wallet');
-    const clearedPlayers = (selectedDayData.players || []).map((p: any) => p.payMethod === 'wallet' ? stripPayment(p) : p);
-    await commitEvent(selectedDateStr, { players: clearedPlayers, isBooked: false, host: null, timeInfo: null, hostCourtsInfo: [], totalPrice: 0, venue: null, eventType: null, dropInPrice: null, dropInStart: null, dropInEnd: null }, walletPlayers);
+    if (!selectedDateStr || !isHostSelected) return;
+    const msg = isPrivateSelected
+      ? '確定要取消訂場嗎？這個私人團與名單會直接刪除。'
+      : '確定要取消訂場嗎？已報名的球友會回到當天的報名池。';
+    if (!confirm(msg)) return;
+    // 儲值付款的球友一併退款
+    await releaseTeam({ ...eventsById }, activeEventId, currentUser.id);
+    setSelectedEventId(null);
     setIsSettingHost(false);
+  };
+
+  const handleToggleLock = async () => {
+    if (!canManageLock) return;
+    const next = !selectedDayData.isPrivate;
+    if (!confirm(next ? '改為私人團？只有管理員、開團人、報名者看得到。' : '改為公開團？所有人都看得到這一團與名單。')) return;
+    await updateDoc(doc(db, 'events', activeEventId), { isPrivate: next });
   };
 
   const openProfile = () => {
@@ -756,7 +802,7 @@ export default function CalendarPage() {
 
     const updatePromises: Promise<void>[] = [];
     eventsSnapshot.forEach((eventDoc) => {
-      const eventDateObj = new Date(eventDoc.id);
+      const eventDateObj = new Date(getEventDate(eventDoc.id, eventDoc.data()));
       if (eventDateObj >= todayObj) {
         const eventData = eventDoc.data();
         let needsUpdate = false;
@@ -787,26 +833,28 @@ export default function CalendarPage() {
     alert('儲存成功！你的暱稱與資料已全面更新！');
   };
 
-  const jumpToDate = (dateStr: string) => {
+  const jumpToDate = (dateStr: string, eventId: string) => {
     const dateObj = new Date(dateStr);
     setViewYear(dateObj.getFullYear());
     setViewMonth(dateObj.getMonth());
     setSelectedDateStr(dateStr);
+    setSelectedEventId(eventId);
+    setIsSettingHost(false);
     setIsProfileOpen(false);
   };
 
   const usedAvatars = allUsers.map(u => u.avatar).filter(a => a !== currentFullUser.avatar);
   const availableAvatars = ANIMAL_OPTIONS.filter(a => !usedAvatars.includes(a));
 
-  const myHostedDates = Object.keys(monthData)
-    .filter(date => monthData[date].isBooked && getEventType(monthData[date]) === 'rental' && monthData[date].host?.id === currentUser.id)
-    .sort((a, b) => new Date(a).getTime() - new Date(b).getTime());
+  const myHostedTeams = Object.entries(visibleEvents)
+    .map(([id, event]) => ({ id, event, date: getEventDate(id, event) }))
+    .filter(t => t.date && t.event.isBooked && getEventType(t.event) === 'rental' && t.event.host?.id === currentUser.id)
+    .sort((a, b) => a.date.localeCompare(b.date) || getStartMinutes(a.event) - getStartMinutes(b.event));
 
   const ongoingLedgers: any[] = [];
   const completedLedgers: any[] = [];
 
-  myHostedDates.forEach(date => {
-    const event = monthData[date];
+  myHostedTeams.forEach(({ id, date, event }) => {
     const totalPlayersCount = (event.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0);
     const feeInfo = getFeeInfo(event);
     const pricePerPerson = feeInfo.fullFee;
@@ -817,7 +865,7 @@ export default function CalendarPage() {
     const totalCollected = paidPlayers.reduce((sum: number, p: any) => sum + feeInfo.getPlayerFee(p), 0);
     const isCompleted = otherPlayers.length > 0 && otherPlayers.every((p: any) => isPlayerPaid(event, p, allUsers));
 
-    const ledgerItem = { date, event, totalPlayersCount, pricePerPerson, feeInfo, totalCollected, otherPlayers, isCompleted };
+    const ledgerItem = { id, date, event, totalPlayersCount, pricePerPerson, feeInfo, totalCollected, otherPlayers, isCompleted };
     if (isCompleted) completedLedgers.push(ledgerItem);
     else ongoingLedgers.push(ledgerItem);
   });
@@ -1002,20 +1050,20 @@ export default function CalendarPage() {
     .map(u => ({ user: u, balance: getWalletBalance(u.id) }))
     .sort((a, b) => a.balance - b.balance); // 負數排前面
   return (
-    <main className="min-h-screen bg-gray-50 flex flex-col items-center py-8 px-4 font-sans relative overflow-hidden">
+    <main className="min-h-screen bg-gray-50 flex flex-col items-center pt-3 pb-8 px-2 font-sans relative overflow-hidden">
       
       {/* 頂部導覽列 */}
-      <div className="w-full max-w-md flex justify-between items-center mb-6 px-2">
+      <div className="w-full max-w-md flex justify-between items-center mb-3 px-2">
         {/* ✨ 將 Link 改成 button，並綁定清除記憶的 handleLogout */}
-        <button onClick={handleLogout} className="text-gray-400 text-sm hover:text-gray-600 transition-colors">
-          ◀ 返回
+        <button onClick={handleLogout} aria-label="返回" className="w-8 h-8 shrink-0 rounded-full bg-white border border-gray-200 shadow-sm flex items-center justify-center text-gray-500 hover:text-gray-700 active:scale-90 transition-transform">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5M11 18l-6-6 6-6" /></svg>
         </button>
-        <div className="flex items-center space-x-4">
-          <button onClick={handlePrevMonth} className="p-2 text-gray-400 hover:text-gray-700 active:scale-90 transition-transform">◀</button>
-          <h2 className="text-xl font-bold text-gray-800 tracking-wide">{viewYear} 年 {viewMonth + 1} 月</h2>
-          <button onClick={handleNextMonth} className="p-2 text-gray-400 hover:text-gray-700 active:scale-90 transition-transform">▶</button>
+        <div className="flex items-center space-x-1">
+          <button onClick={handlePrevMonth} className="p-1.5 text-xs text-gray-400 hover:text-gray-700 active:scale-90 transition-transform">◀</button>
+          <h2 className="text-base font-bold text-gray-800 whitespace-nowrap">{viewYear} 年 {viewMonth + 1} 月</h2>
+          <button onClick={handleNextMonth} className="p-1.5 text-xs text-gray-400 hover:text-gray-700 active:scale-90 transition-transform">▶</button>
         </div>
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center space-x-2 shrink-0">
           {/* ✨ 只有管理員才看得到這顆齒輪 */}
           {isAdmin && (
             <Link href="/admin" className="text-xl opacity-50 hover:opacity-100 transition-opacity">⚙️</Link>
@@ -1027,25 +1075,32 @@ export default function CalendarPage() {
       </div>
 
       {/* 日曆主體 */}
-      <div className="w-full max-w-md bg-white rounded-[2rem] shadow-sm p-5 border border-gray-100 relative">
+      <div className="w-full max-w-md bg-white rounded-[2rem] shadow-sm px-2 py-4 border border-gray-100 relative">
 
         {/* 星期排列：一～日 */}
-        <div className="grid grid-cols-7 gap-2 mb-4 text-center">
+        <div className="grid grid-cols-7 gap-1 mb-3 text-center">
           {[...weekDays.slice(1), weekDays[0]].map((day, idx) => <div key={day} className={`text-xs font-bold ${idx >= 5 ? 'text-orange-400' : 'text-gray-400'}`}>{day}</div>)}
         </div>
-        <div className="grid grid-cols-7 gap-2">
+        <div className="grid grid-cols-7 gap-1">
           {calendarGrid.map((dayItem, idx) => {
             const dateStr = formatDate(dayItem.dateObj);
             const isWeekend = dayItem.dateObj.getDay() === 0 || dayItem.dateObj.getDay() === 6;
             const isToday = dateStr === formatDate(todayObj);
             const isPast = dayItem.dateObj < todayObj;
             
-            const dayData = monthData[dateStr] || { players: [] };
-            const totalPlayers = dayData.players?.reduce((sum: number, p: any) => sum + (p.count || 1), 0) || 0;
-            const hasSignedUp = dayData.players?.some((p: any) => p.id === currentUser.id);
-            const isBooked = dayData.isBooked || false;
-            const isDropInDay = isBooked && getEventType(dayData) === 'dropIn';
-            const dayRange = isBooked && !isDropInDay ? getOverallRange(dayData) : null;
+            const teams = getTeams(visibleEvents, dateStr);
+            const dayEntries = [getPool(visibleEvents, dateStr).data, ...teams.map(t => t.data)];
+            const isIn = (e: any) => (e.players || []).some((p: any) => p.id === currentUser.id);
+            const totalPlayers = dayEntries.reduce((sum: number, e: any) => sum + (e.players || []).reduce((n: number, p: any) => n + (p.count || 1), 0), 0);
+            const hasSignedUp = dayEntries.some(isIn);
+            const isBooked = teams.length > 0;
+            const signedTeam = teams.some(t => isIn(t.data));
+            const isMultiTeam = teams.length > 1;
+            const poolCount = (dayEntries[0].players || []).reduce((n: number, p: any) => n + (p.count || 1), 0);
+            const dayData: any = teams[0]?.data || {};
+            const isDropInDay = teams.length === 1 && getEventType(dayData) === 'dropIn';
+            const dayRange = teams.length === 1 && !isDropInDay ? getOverallRange(dayData) : null;
+            const venueShort = dayData.venue?.name?.substring(0, 3);
             const isMultiSelected = multiSelectedDates.includes(dateStr);
 
             return (
@@ -1063,19 +1118,19 @@ export default function CalendarPage() {
                   } 
                   // 正常模式下：
                   else {
-                    setSelectedDateStr(dateStr); setIsSettingHost(false); 
+                    setSelectedDateStr(dateStr); setSelectedEventId(null); setIsSettingHost(false); 
                   }
                 }}
                 className={`
-                  relative h-24 rounded-xl flex flex-col items-center py-1.5 transition-all overflow-hidden cursor-pointer active:scale-95
+                  relative min-w-0 min-h-24 rounded-xl flex flex-col items-center justify-start py-1.5 transition-all overflow-hidden cursor-pointer active:scale-95
                   ${!isMultiSelectMode ? 'hover:bg-gray-100' : ''}
                   ${!isWeekend && !hasSignedUp ? 'bg-gray-50' : ''}
                   ${isWeekend && !hasSignedUp ? 'bg-gray-50' : ''}
                   ${hasSignedUp && !isMultiSelectMode ? 'bg-blue-50/50' : ''}
                   ${isPast ? 'opacity-60 grayscale' : ''}
                   ${isMultiSelectMode && isMultiSelected ? 'bg-blue-100 border-2 border-blue-500 shadow-inner' : ''}
-                  ${!isMultiSelectMode && hasSignedUp && isBooked && !isDropInDay ? 'ring-2 ring-emerald-400' : ''}
-                  ${!isMultiSelectMode && !(hasSignedUp && isBooked) && !isDropInDay ? 'border-2 border-transparent' : ''}
+                  ${!isMultiSelectMode && signedTeam && !isDropInDay && !isMultiTeam ? 'ring-2 ring-emerald-400' : ''}
+                  ${!isMultiSelectMode && (!signedTeam || isMultiTeam) && !isDropInDay ? 'border-2 border-transparent' : ''}
                   ${!isMultiSelectMode && isDropInDay ? `border-2 border-dashed ${hasSignedUp ? 'border-emerald-400' : 'border-orange-400'}` : ''}
                 `}
               >
@@ -1086,8 +1141,8 @@ export default function CalendarPage() {
 
                 {/* 1. 上方圓點與日期 (保留你原本的設定) */}
                 <div className="flex items-center justify-center space-x-1 mb-1">
-                  {isBooked && hasSignedUp && <div className="w-1.5 h-1.5 rounded-full bg-emerald-500"></div>}
-                  {isBooked && !hasSignedUp && <div className="w-1.5 h-1.5 rounded-full bg-orange-400"></div>}
+                  {isBooked && signedTeam && <div className="w-1.5 h-1.5 rounded-full bg-emerald-500"></div>}
+                  {isBooked && !signedTeam && <div className="w-1.5 h-1.5 rounded-full bg-orange-400"></div>}
                   {!isBooked && hasSignedUp && <div className="w-1.5 h-1.5 rounded-full bg-blue-500"></div>}
                   
                   <div className={`text-sm font-bold w-6 h-6 flex items-center justify-center ${isToday ? 'bg-blue-500 text-white rounded-full' : !dayItem.isCurrentMonth ? 'text-gray-300' : hasSignedUp ? 'text-blue-700' : 'text-gray-700'}`}>
@@ -1096,14 +1151,25 @@ export default function CalendarPage() {
                 </div>
                 
                 {/* 2. 全新排版：時間(大) ➔ 場地(中) ➔ 人數(小) (保留你原本的設定) */}
-                <div className="flex flex-col items-center justify-center w-full space-y-1">
+                <div className={`flex flex-col items-center justify-center w-full ${isMultiTeam ? 'space-y-0.5' : 'space-y-1'}`}>
+                  {/* 多團：每團一個圓框（依時間排序）：時段／球場／人數 */}
+                  {isMultiTeam && teams.map(t => (
+                    <span
+                      key={t.id}
+                      className={`w-full flex flex-col items-center rounded-lg border py-0.5 text-[9px] leading-[11px] tracking-tighter whitespace-nowrap overflow-hidden ${getEventType(t.data) === 'dropIn' ? 'border-dashed' : ''} ${isIn(t.data) ? 'bg-emerald-50 border-emerald-400' : 'bg-orange-50 border-orange-300'}`}
+                    >
+                      <span className="font-extrabold text-blue-700">{teamTimeLabel(t.data)}</span>
+                      <span className="font-bold text-emerald-700">{t.data.venue?.name?.substring(0, 3)}</span>
+                      <span className="font-bold text-gray-500 flex items-center">👤{(t.data.players || []).reduce((n: number, p: any) => n + (p.count || 1), 0)}{t.data.isPrivate && <LockIcon className="ml-0.5" />}</span>
+                    </span>
+                  ))}
                   {isDropInDay && typeof dayData.dropInStart === 'string' && typeof dayData.dropInEnd === 'string' && (
                     <>
                       <span className="text-[10px] text-blue-700 font-extrabold tracking-tighter leading-none">
                         {fmtClockCompact(dayData.dropInStart)}-{fmtClockCompact(dayData.dropInEnd, true)}
                       </span>
                       <span className="text-[10px] text-emerald-700 font-bold whitespace-nowrap overflow-hidden leading-none">
-                        {dayData.venue?.name?.substring(0, 3)}
+                        {venueShort}
                       </span>
                     </>
                   )}
@@ -1113,16 +1179,19 @@ export default function CalendarPage() {
                         {fmtRange(dayRange)}
                       </span>
                       <span className="text-[10px] text-emerald-700 font-bold whitespace-nowrap overflow-hidden leading-none">
-                        {dayData.venue?.name?.substring(0, 3)}
+                        {venueShort}
                       </span>
                     </>
                   )}
                   
                   {/* 下方原本顯示人數的區塊維持不動 */}
-                  {totalPlayers > 0 ? (
+                  {isMultiTeam ? (
+                    poolCount > 0 && <span className="text-[9px] leading-none font-bold text-gray-500">💬{poolCount}</span>
+                  ) : totalPlayers > 0 || dayData.isPrivate ? (
                     <span className={`text-[10px] font-bold leading-none flex items-center justify-center mt-1 ${hasSignedUp ? 'text-gray-700' : 'text-gray-500'}`}>
                       <span>👤</span>
                       <span className="ml-0.5">{totalPlayers}</span>
+                      {dayData.isPrivate && <LockIcon className="ml-0.5" />}
                       
                       {/* 如果自己有報名，就在旁邊加上自己的頭像 */}
                       {hasSignedUp && currentFullUser?.avatar && (
@@ -1311,6 +1380,35 @@ export default function CalendarPage() {
                 )}
               </div>
 
+              {/* 當天的團（依時間排序）＋報名池 */}
+              {dayTeams.length > 0 && !isSettingHost && (
+                <div className="flex flex-wrap gap-2 mb-4">
+                  {dayTeams.map(t => {
+                    const active = t.id === activeEventId;
+                    const count = (t.data.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0);
+                    return (
+                      <button key={t.id} onClick={() => setSelectedEventId(t.id)} className={`px-3 py-1.5 rounded-xl text-xs font-bold border text-left active:scale-95 ${getEventType(t.data) === 'dropIn' ? 'border-dashed' : ''} ${active ? 'bg-emerald-500 text-white border-emerald-600 shadow-sm' : 'bg-white text-gray-600 border-gray-300'}`}>
+                        <span className="block">{t.data.isPrivate && <LockIcon className="mr-1" />}{getEventType(t.data) === 'dropIn' ? '🏓 ' : ''}{teamTimeLabel(t.data)}</span>
+                        <span className={`block text-[10px] ${active ? 'text-emerald-50' : 'text-gray-400'}`}>{t.data.venue?.name?.substring(0, 6)} · 👤{count}</span>
+                      </button>
+                    );
+                  })}
+                  <button onClick={() => setSelectedEventId('pool')} className={`px-3 py-1.5 rounded-xl text-xs font-bold border active:scale-95 ${!activeTeam ? 'bg-blue-500 text-white border-blue-600 shadow-sm' : 'bg-white text-gray-600 border-gray-300'}`}>
+                    <span className="block">💬 報名池</span>
+                    <span className={`block text-[10px] ${!activeTeam ? 'text-blue-50' : 'text-gray-400'}`}>👤{(dayPool.data.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0)}</span>
+                  </button>
+                  {!isPastSelected && (
+                    <button onClick={openNewHost} className="px-3 py-1.5 rounded-xl text-xs font-bold border border-dashed border-orange-400 text-orange-600 bg-orange-50 active:scale-95">＋ 再開一團</button>
+                  )}
+                </div>
+              )}
+
+              {canManageLock && !isSettingHost && (
+                <button onClick={handleToggleLock} className="mb-3 px-3 py-1.5 rounded-lg text-xs font-bold bg-white border border-gray-300 text-gray-700 shadow-sm active:scale-95">
+                  <LockIcon open={!isPrivateSelected} className="mr-1" />{isPrivateSelected ? '私人團（點擊改為公開）' : '公開團（點擊改為私人）'}
+                </button>
+              )}
+
               {selectedDayData.isBooked && selectedDayData.venue && !isSettingHost && (
                 <div className="bg-emerald-50/50 border border-emerald-100 rounded-2xl p-4 mb-6 space-y-3 shadow-sm">
                   <div className="flex items-center justify-between">
@@ -1389,7 +1487,7 @@ export default function CalendarPage() {
               )}
 
               {/* ✨ 隨時都可當主揪 */}
-              {!selectedDayData.isBooked && !isPastSelected && !isSettingHost && (
+              {dayTeams.length === 0 && !isPastSelected && !isSettingHost && (
                 <div className="bg-orange-50 rounded-2xl p-5 mb-6 border border-orange-100 text-center shadow-sm">
                   <div className="text-orange-800 font-bold text-sm mb-3">🔔 目前尚無主揪，你要幫大家訂場地嗎？</div>
                   <button onClick={openNewHost} className="w-full py-3 bg-orange-500 text-white font-bold rounded-xl shadow-sm hover:bg-orange-600 active:scale-95 transition-transform">
@@ -1401,12 +1499,15 @@ export default function CalendarPage() {
               {isSettingHost && (
                 <div className="bg-white border-2 border-orange-400 rounded-2xl p-4 mb-6 shadow-sm">
                   <div className="flex justify-between items-center mb-4">
-                    <h4 className="font-bold text-orange-600 text-sm flex items-center">👑 主揪設定場地</h4>
-                    {selectedDayData.isBooked && selectedDayData.host?.id === currentUser.id && (
+                    <h4 className="font-bold text-orange-600 text-sm flex items-center">👑 {isEditingHost ? '編輯此團' : '開新團'}</h4>
+                    {isEditingHost && isHostSelected && (
                       <button onClick={handleCancelHost} className="text-xs text-red-500 font-bold bg-red-50 px-2 py-1 rounded-md">取消訂場</button>
                     )}
                   </div>
                   <div className="space-y-4">
+                    <button type="button" onClick={() => setHostIsPrivate(v => !v)} className={`w-full py-2.5 px-3 rounded-xl border text-sm font-bold text-left active:scale-95 ${hostIsPrivate ? 'bg-gray-800 text-white border-gray-800' : 'bg-gray-50 text-gray-600 border-gray-200'}`}>
+                      <LockIcon open={!hostIsPrivate} className="mr-1.5" />{hostIsPrivate ? '私人團：只有管理員、開團人、報名者看得到' : '公開團：所有人都看得到'}
+                    </button>
                     <div>
                       <label className="block text-xs font-bold text-gray-500 mb-1.5">選擇球場</label>
                       <select value={hostVenue} onChange={e => { setHostVenue(e.target.value); setHostCourtsInfo([]); }} className="w-full text-gray-900 bg-white opacity-100 border border-gray-200 rounded-xl px-3 py-2.5 text-sm font-medium focus:outline-none">
@@ -1417,12 +1518,11 @@ export default function CalendarPage() {
                     <div>
                       <label className="block text-xs font-bold text-gray-500 mb-1.5">勾選場地</label>
                       <div className="flex flex-wrap gap-2">
-                        <label className={`flex items-center px-3 py-2 rounded-xl border border-dashed text-sm select-none transition-colors ${existingEventType === 'rental' ? 'opacity-40 cursor-not-allowed bg-gray-50 border-gray-300 text-gray-400' : hostMode === 'dropIn' ? 'cursor-pointer bg-orange-50 border-orange-400 text-orange-700 font-bold' : 'cursor-pointer bg-gray-50 border-gray-300 text-gray-600'}`}>
+                        <label className={`flex items-center px-3 py-2 rounded-xl border border-dashed text-sm select-none transition-colors ${hostMode === 'dropIn' ? 'cursor-pointer bg-orange-50 border-orange-400 text-orange-700 font-bold' : 'cursor-pointer bg-gray-50 border-gray-300 text-gray-600'}`}>
                           <input
                             type="checkbox"
                             className="hidden"
                             checked={hostMode === 'dropIn'}
-                            disabled={existingEventType === 'rental'}
                             onChange={() => {
                               if (hostMode === 'dropIn') { setHostMode('rental'); }
                               else { setHostMode('dropIn'); setHostCourtsInfo([]); }
@@ -1432,21 +1532,14 @@ export default function CalendarPage() {
                         </label>
                         {venues.find(v => v.id === hostVenue)?.courtNames?.map((courtName: string) => {
                           const isSelected = hostCourtsInfo.some(c => c.name === courtName);
-                          const courtDisabled = existingEventType === 'dropIn';
                           return (
-                            <label key={courtName} className={`flex items-center px-3 py-2 rounded-xl border text-sm transition-colors select-none ${courtDisabled ? 'opacity-40 cursor-not-allowed bg-gray-50 border-gray-200 text-gray-400' : 'cursor-pointer'} ${!courtDisabled && isSelected ? 'bg-orange-50 border-orange-400 text-orange-700 font-bold' : !courtDisabled ? 'bg-gray-50 border-gray-200 text-gray-600' : ''}`}>
-                              <input type="checkbox" className="hidden" checked={isSelected} disabled={courtDisabled} onChange={() => { setHostMode('rental'); handleCourtToggle(courtName); }} />
+                            <label key={courtName} className={`flex items-center px-3 py-2 rounded-xl border text-sm transition-colors select-none cursor-pointer ${isSelected ? 'bg-orange-50 border-orange-400 text-orange-700 font-bold' : 'bg-gray-50 border-gray-200 text-gray-600'}`}>
+                              <input type="checkbox" className="hidden" checked={isSelected} onChange={() => { setHostMode('rental'); handleCourtToggle(courtName); }} />
                               {courtName}
                             </label>
                           )
                         })}
                       </div>
-                      {existingEventType === 'rental' && (
-                        <div className="text-[11px] text-red-500 font-bold mt-1.5">⚠️ 這天已經有包場，不能再開臨打團（需先取消訂場）</div>
-                      )}
-                      {existingEventType === 'dropIn' && (
-                        <div className="text-[11px] text-red-500 font-bold mt-1.5">⚠️ 這天已經有臨打團，不能再開包場（需先取消訂場）</div>
-                      )}
                     </div>
 
                     {hostMode === 'dropIn' && (
@@ -1550,10 +1643,11 @@ export default function CalendarPage() {
                 </div>
               )}
 
-              {/* --- 報名名單與收款區塊 --- */}
+              {/* --- 報名名單與收款區塊（開新團時隱藏） --- */}
+              {!isCreatingTeam && (
               <div>
                 <h4 className="text-sm font-bold text-gray-500 mb-4 flex justify-between">
-                  <span>👥 報名名單 (共 {selectedTotalPlayers} 人)</span>
+                  <span>👥 {dayTeams.length > 0 && !activeTeam ? '報名池' : '報名名單'} (共 {selectedTotalPlayers} 人)</span>
                 </h4>
                 
                 <div className="space-y-3 mb-4">
@@ -1603,7 +1697,7 @@ export default function CalendarPage() {
                               onChange={e => {
                                 const s = Number(e.target.value);
                                 const eNew = Math.max(userRange.e, s + 1);
-                                handleChangePlayRange(selectedDateStr, user.id, s <= feeInfo.minS && eNew >= feeInfo.maxE ? null : { start: s, end: eNew });
+                                handleChangePlayRange(activeEventId, user.id, s <= feeInfo.minS && eNew >= feeInfo.maxE ? null : { start: s, end: eNew });
                               }}
                               className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded-lg px-1 py-1 text-xs font-bold focus:outline-none"
                             >
@@ -1616,7 +1710,7 @@ export default function CalendarPage() {
                               value={userRange.e}
                               onChange={e => {
                                 const en = Number(e.target.value);
-                                handleChangePlayRange(selectedDateStr, user.id, userRange.s <= feeInfo.minS && en >= feeInfo.maxE ? null : { start: userRange.s, end: en });
+                                handleChangePlayRange(activeEventId, user.id, userRange.s <= feeInfo.minS && en >= feeInfo.maxE ? null : { start: userRange.s, end: en });
                               }}
                               className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded-lg px-1 py-1 text-xs font-bold focus:outline-none"
                             >
@@ -1636,7 +1730,7 @@ export default function CalendarPage() {
                             <span className="px-2 py-1 rounded-lg text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 shadow-sm whitespace-nowrap">已付</span>
                           ) : userPaid ? (
                             <button
-                              onClick={() => canTogglePayment && handleTogglePayment(selectedDateStr, user.id, true)}
+                              onClick={() => canTogglePayment && handleTogglePayment(activeEventId, user.id, true)}
                               disabled={!canTogglePayment}
                               className={`px-2 py-1 rounded-lg text-xs font-bold shadow-sm transition-all whitespace-nowrap bg-emerald-500 text-white border border-emerald-600 ${!canTogglePayment ? 'cursor-not-allowed opacity-80' : 'active:scale-95'}`}
                             >
@@ -1645,14 +1739,14 @@ export default function CalendarPage() {
                           ) : canTogglePayment ? (
                             <div className="flex items-center gap-1">
                               <button
-                                onClick={() => handleWalletPay(selectedDateStr, user.id)}
+                                onClick={() => handleWalletPay(activeEventId, user.id)}
                                 className={`px-2 py-1 rounded-lg text-[10px] leading-tight font-bold shadow-sm transition-all border ${walletUsable ? 'bg-amber-50 text-amber-700 border-amber-300 active:scale-95' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'}`}
                                 title={walletUsable ? '從金卡儲值扣除' : '主揪非管理員，無法使用儲值'}
                               >
                                 儲值<br />扣除
                               </button>
                               <button
-                                onClick={() => handleTogglePayment(selectedDateStr, user.id, false)}
+                                onClick={() => handleTogglePayment(activeEventId, user.id, false)}
                                 className="px-2 py-1 rounded-lg text-xs font-bold shadow-sm transition-all whitespace-nowrap bg-gray-100 text-gray-600 border border-gray-200 hover:bg-gray-200 active:scale-95"
                               >
                                 另付
@@ -1665,9 +1759,9 @@ export default function CalendarPage() {
                           )}
 
                           {/* ✨ 加上這段：管理員踢人按鈕 (放在付款按鈕旁邊) */}
-                          {isAdmin && (
+                          {canManageMembers && (
                             <button 
-                              onClick={() => handleAdminRemovePlayer(selectedDateStr, user)} 
+                              onClick={() => handleAdminRemovePlayer(activeEventId, user)} 
                               aria-label="刪除"
                               className="px-2 py-1 rounded-lg text-xs font-bold bg-red-50 text-red-600 border border-red-200 active:scale-95 transition-transform shadow-sm hover:bg-red-100"
                             >
@@ -1708,15 +1802,17 @@ export default function CalendarPage() {
                   </div>
                 )}
               </div>
+              )}
             </div>
 
+            {!isCreatingTeam && (
             <div className="absolute bottom-0 left-0 w-full p-6 bg-gradient-to-t from-white via-white to-transparent pointer-events-none">
               <div className="pointer-events-auto space-y-2">
-                {/* ✨ 管理員專屬：在任何日期都可幫別人報名 */}
-                {isAdmin && (
+                {/* ✨ 管理員（任何團）／開團人（自己的私人團）幫人報名 */}
+                {canManageMembers && (
                   <div className="bg-red-50 border border-red-200 rounded-2xl p-3 space-y-2">
                     <div className="text-[11px] font-bold text-red-700 flex items-center">
-                      <span className="mr-1">⚙️</span> 管理員幫人報名
+                      <span className="mr-1">⚙️</span> {isAdmin ? '管理員幫人報名' : '加入私人團成員'}
                     </div>
                     <div className="flex space-x-2">
                       <select
@@ -1766,6 +1862,7 @@ export default function CalendarPage() {
                 )}
               </div>
             </div>
+            )}
           </div>
         </div>
       )}
@@ -1955,13 +2052,13 @@ export default function CalendarPage() {
                   ) : (
                     <>
                       {ongoingLedgers.map(ledger => (
-                        <div key={ledger.date} className="bg-white p-4 rounded-2xl shadow-sm border border-orange-200 relative">
+                        <div key={ledger.id} className="bg-white p-4 rounded-2xl shadow-sm border border-orange-200 relative">
                           <div className="flex justify-between items-start mb-3">
-                            <div className="cursor-pointer group" onClick={() => jumpToDate(ledger.date)}>
+                            <div className="cursor-pointer group" onClick={() => jumpToDate(ledger.date, ledger.id)}>
                               <div className="font-bold text-gray-800 text-lg flex items-center group-hover:text-blue-600 transition-colors">
                                 {ledger.date.replace('2026-', '')} <span className="ml-1 text-xs bg-gray-100 px-2 py-0.5 rounded text-gray-500">前往日曆 ➔</span>
                               </div>
-                              <div className="text-xs text-emerald-600 font-bold mt-0.5">{ledger.event.venue?.name}</div>
+                              <div className="text-xs text-emerald-600 font-bold mt-0.5">{ledger.event.isPrivate && <LockIcon className="mr-1" />}{ledger.event.venue?.name} {teamTimeLabel(ledger.event)}</div>
                             </div>
                             <div className="text-right">
                               <div className="text-xs text-gray-500">預收總額</div>
@@ -2012,7 +2109,7 @@ export default function CalendarPage() {
                                       <span className="px-2 py-1 rounded text-[10px] font-bold bg-emerald-50 text-emerald-600 border border-emerald-200">已付</span>
                                     ) : (
                                       <button
-                                        onClick={() => handleTogglePayment(ledger.date, p.id, paid)}
+                                        onClick={() => handleTogglePayment(ledger.id, p.id, paid)}
                                         className={`px-3 py-1 rounded text-xs font-bold active:scale-95 transition-all ${
                                           paid
                                             ? 'bg-gray-100 text-gray-500 border border-gray-200'
@@ -2036,12 +2133,12 @@ export default function CalendarPage() {
                           <h4 className="text-sm font-bold text-gray-400 mb-4 flex items-center"><span className="mr-2">✅</span> 已結清的歷史帳單</h4>
                           <div className="space-y-3">
                             {completedLedgers.map(ledger => (
-                              <div key={ledger.date} className="bg-gray-100 p-3 rounded-xl flex justify-between items-center opacity-60 hover:opacity-100 transition-opacity cursor-pointer" onClick={() => jumpToDate(ledger.date)}>
+                              <div key={ledger.id} className="bg-gray-100 p-3 rounded-xl flex justify-between items-center opacity-60 hover:opacity-100 transition-opacity cursor-pointer" onClick={() => jumpToDate(ledger.date, ledger.id)}>
                                 <div>
                                   <div className="font-bold text-gray-500 flex items-center">
                                     {ledger.date.replace('2026-', '')} <span className="ml-2 text-[10px] bg-white px-1.5 rounded text-gray-400">查看 ➔</span>
                                   </div>
-                                  <div className="text-xs text-gray-400 mt-0.5">{ledger.event.venue?.name}</div>
+                                  <div className="text-xs text-gray-400 mt-0.5">{ledger.event.isPrivate && <LockIcon className="mr-1" />}{ledger.event.venue?.name} {teamTimeLabel(ledger.event)}</div>
                                 </div>
                                 <div className="text-emerald-600 font-bold text-sm">
                                   已收齊 ${ledger.event.totalPrice}
