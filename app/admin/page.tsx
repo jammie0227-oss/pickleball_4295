@@ -4,7 +4,49 @@ import { useState, useEffect } from 'react';
 import { collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 
-const getEmptyDayPricing = () => Array(24).fill({ isOpen: false, price: 0 });
+type HourPricing = { isOpen: boolean; price: number };
+type CourtPricing = { weekdayPricing: HourPricing[]; saturdayPricing: HourPricing[]; sundayPricing: HourPricing[] };
+type PricingGroup = CourtPricing & {
+  id: string;
+  courts: string[];
+  courtInput: string;
+  selectedHours: number[];
+  batchPrice: number | '';
+};
+
+const createPricingGroup = (pricing: CourtPricing = {
+  weekdayPricing: getEmptyDayPricing(),
+  saturdayPricing: getEmptyDayPricing(),
+  sundayPricing: getEmptyDayPricing(),
+}, courts: string[] = []): PricingGroup => ({
+  id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  courts,
+  courtInput: '',
+  selectedHours: [],
+  batchPrice: '',
+  weekdayPricing: normalizeDayPricing(pricing.weekdayPricing),
+  saturdayPricing: normalizeDayPricing(pricing.saturdayPricing),
+  sundayPricing: normalizeDayPricing(pricing.sundayPricing),
+});
+
+const pricingSignature = (pricing: CourtPricing) => JSON.stringify({
+  weekdayPricing: normalizeDayPricing(pricing.weekdayPricing),
+  saturdayPricing: normalizeDayPricing(pricing.saturdayPricing),
+  sundayPricing: normalizeDayPricing(pricing.sundayPricing),
+});
+
+const getEmptyDayPricing = (): HourPricing[] => Array.from({ length: 24 }, () => ({ isOpen: false, price: 0 }));
+const normalizeDayPricing = (pricing: unknown): HourPricing[] => {
+  const entries: unknown[] = Array.isArray(pricing)
+    ? pricing
+    : pricing && typeof pricing === 'object'
+      ? Object.values(pricing as Record<string, unknown>)
+      : [];
+  return Array.from({ length: 24 }, (_, hour) => {
+    const entry = entries[hour] as Partial<HourPricing> | undefined;
+    return { isOpen: Boolean(entry?.isOpen), price: Number(entry?.price) || 0 };
+  });
+};
 
 export default function AdminPage() {
   const [adminTab, setAdminTab] = useState<'venues' | 'users'>('venues'); // 新增：後台頁籤狀態
@@ -20,15 +62,7 @@ export default function AdminPage() {
   const [bookingUrl, setBookingUrl] = useState('');
   const [parkingNote, setParkingNote] = useState('');
   const [bookingNote, setBookingNote] = useState('');
-  const [courtNames, setCourtNames] = useState<string[]>([]);
-  const [newCourtInput, setNewCourtInput] = useState('');
-
-  const [weekdayPricing, setWeekdayPricing] = useState(getEmptyDayPricing());
-  const [saturdayPricing, setSaturdayPricing] = useState(getEmptyDayPricing());
-  const [sundayPricing, setSundayPricing] = useState(getEmptyDayPricing());
-
-  const [selectedHours, setSelectedHours] = useState<number[]>([]);
-  const [batchPrice, setBatchPrice] = useState<number | ''>('');
+  const [pricingGroups, setPricingGroups] = useState<PricingGroup[]>([createPricingGroup()]);
 
   useEffect(() => {
     const unsubVenues = onSnapshot(collection(db, 'venues'), (snapshot) => {
@@ -50,69 +84,137 @@ export default function AdminPage() {
 
   // --- 場地管理邏輯 ---
   const openAddModal = () => {
-    setEditingId(null); setName(''); setMapUrl(''); setBookingUrl(''); setCourtNames([]);setParkingNote('');;setBookingNote('');
-    setWeekdayPricing(getEmptyDayPricing()); setSaturdayPricing(getEmptyDayPricing()); setSundayPricing(getEmptyDayPricing());
-    setSelectedHours([]); setIsModalOpen(true);
+    setEditingId(null); setName(''); setMapUrl(''); setBookingUrl(''); setParkingNote(''); setBookingNote('');
+    setPricingGroups([createPricingGroup()]);
+    setIsModalOpen(true);
   };
 
   const openEditModal = (venue: any) => {
     setEditingId(venue.id); setName(venue.name); setMapUrl(venue.mapUrl || ''); setBookingUrl(venue.bookingUrl || '');
-    setCourtNames(venue.courtNames || []);
     setParkingNote(typeof venue.parkingNote === 'string' ? venue.parkingNote : ''); // ✨ 讀取舊資料
     setBookingNote(typeof venue.bookingNote === 'string' ? venue.bookingNote : ''); // ✨ 讀取舊資料
-    setWeekdayPricing(venue.weekdayPricing || getEmptyDayPricing());
-    setSaturdayPricing(venue.saturdayPricing || venue.weekendPricing || getEmptyDayPricing());
-    setSundayPricing(venue.sundayPricing || venue.weekendPricing || getEmptyDayPricing());
-    setSelectedHours([]); setIsModalOpen(true);
+    const defaultPricing: CourtPricing = {
+      weekdayPricing: normalizeDayPricing(venue.weekdayPricing),
+      saturdayPricing: normalizeDayPricing(venue.saturdayPricing || venue.weekendPricing),
+      sundayPricing: normalizeDayPricing(venue.sundayPricing || venue.weekendPricing),
+    };
+    const storedCourtPricing: Record<string, unknown> = venue.courtPricing && typeof venue.courtPricing === 'object' ? venue.courtPricing : {};
+    const normalizedCourtPricing: Record<string, CourtPricing> = {};
+    Object.entries(storedCourtPricing).forEach(([courtName, storedPricing]) => {
+      const pricing = storedPricing as Partial<CourtPricing> & { weekendPricing?: unknown };
+      normalizedCourtPricing[courtName] = {
+        weekdayPricing: normalizeDayPricing(pricing?.weekdayPricing),
+        saturdayPricing: normalizeDayPricing(pricing?.saturdayPricing || pricing?.weekendPricing),
+        sundayPricing: normalizeDayPricing(pricing?.sundayPricing || pricing?.weekendPricing),
+      };
+    });
+    const storedCourtNames = Array.isArray(venue.courts)
+      ? venue.courts
+      : Array.isArray(venue.courtNames)
+        ? venue.courtNames
+        : [];
+    const allCourtNames = Array.from(new Set([
+      ...storedCourtNames.filter((court: unknown): court is string => typeof court === 'string' && court.trim() !== ''),
+      ...Object.keys(normalizedCourtPricing),
+    ]));
+    const groupsBySignature = new Map<string, PricingGroup>();
+    const defaultGroup = createPricingGroup(defaultPricing);
+    groupsBySignature.set(pricingSignature(defaultPricing), defaultGroup);
+    allCourtNames.forEach((courtName: string) => {
+      const pricing = normalizedCourtPricing[courtName] || defaultPricing;
+      const signature = pricingSignature(pricing);
+      let group = groupsBySignature.get(signature);
+      if (!group) {
+        group = createPricingGroup(pricing);
+        groupsBySignature.set(signature, group);
+      }
+      group.courts.push(courtName);
+    });
+    setPricingGroups(Array.from(groupsBySignature.values()));
+    setIsModalOpen(true);
   };
 
-  const handleAddCourt = () => {
-    if (newCourtInput.trim() && !courtNames.includes(newCourtInput.trim())) {
-      setCourtNames([...courtNames, newCourtInput.trim()]); setNewCourtInput('');
-    }
-  };
-  const handleRemoveCourt = (target: string) => setCourtNames(courtNames.filter(c => c !== target));
-
-  const toggleHourSelection = (hour: number) => {
-    setSelectedHours(prev => prev.includes(hour) ? prev.filter(h => h !== hour) : [...prev, hour].sort((a, b) => a - b));
+  const updatePricingGroup = (groupId: string, update: (group: PricingGroup) => PricingGroup) => {
+    setPricingGroups(previous => previous.map(group => group.id === groupId ? update(group) : group));
   };
 
-  const selectAll = () => setSelectedHours(Array.from({length: 24}, (_, i) => i));
-  const selectDaytime = () => setSelectedHours(Array.from({length: 12}, (_, i) => i + 6));
-  const selectNight = () => setSelectedHours(Array.from({length: 6}, (_, i) => i + 18));
-  const clearSelection = () => setSelectedHours([]);
+  const handleAddCourt = (groupId: string) => {
+    const group = pricingGroups.find(item => item.id === groupId);
+    if (!group) return;
+    const existingNames = new Set(pricingGroups.flatMap(item => item.courts));
+    const newNames = group.courtInput
+      .split(',')
+      .map(court => typeof court === 'string' ? court.trim() : '')
+      .filter(court => court && !existingNames.has(court));
+    if (newNames.length === 0) return;
+    updatePricingGroup(groupId, current => ({ ...current, courts: [...current.courts, ...newNames], courtInput: '' }));
+  };
 
-  const applyPricing = (target: 'weekday' | 'saturday' | 'sunday' | 'closed') => {
-    if (selectedHours.length === 0) return alert('請先點選下方列表的時段！');
-    if (target !== 'closed' && batchPrice === '') return alert('請輸入金額！');
+  const handleRemoveCourt = (groupId: string, target: string) => {
+    updatePricingGroup(groupId, group => ({ ...group, courts: group.courts.filter(court => court !== target) }));
+  };
 
-    const newSetting = { isOpen: target !== 'closed', price: target !== 'closed' ? Number(batchPrice) : 0 };
-    
-    if (target === 'weekday' || target === 'closed') {
-      const newPricing = [...weekdayPricing]; selectedHours.forEach(h => newPricing[h] = newSetting); setWeekdayPricing(newPricing);
-    }
-    if (target === 'saturday' || target === 'closed') {
-      const newPricing = [...saturdayPricing]; selectedHours.forEach(h => newPricing[h] = newSetting); setSaturdayPricing(newPricing);
-    }
-    if (target === 'sunday' || target === 'closed') {
-      const newPricing = [...sundayPricing]; selectedHours.forEach(h => newPricing[h] = newSetting); setSundayPricing(newPricing);
-    }
+  const toggleGroupHour = (groupId: string, hour: number) => {
+    updatePricingGroup(groupId, group => ({
+      ...group,
+      selectedHours: group.selectedHours.includes(hour)
+        ? group.selectedHours.filter(selectedHour => selectedHour !== hour)
+        : [...group.selectedHours, hour].sort((a, b) => a - b),
+    }));
+  };
+
+  const selectGroupHours = (groupId: string, hours: number[]) => {
+    updatePricingGroup(groupId, group => ({ ...group, selectedHours: hours }));
+  };
+
+  const applyGroupPricing = (groupId: string, target: 'weekday' | 'saturday' | 'sunday' | 'closed') => {
+    const group = pricingGroups.find(item => item.id === groupId);
+    if (!group || group.selectedHours.length === 0) return alert('請先點選下方列表的時段！');
+    if (target !== 'closed' && group.batchPrice === '') return alert('請輸入金額！');
+    const setting: HourPricing = { isOpen: target !== 'closed', price: target !== 'closed' ? Number(group.batchPrice) : 0 };
+    updatePricingGroup(groupId, current => {
+      const updatedGroup = { ...current };
+      const updateDay = (day: keyof CourtPricing) => {
+        const pricing = normalizeDayPricing(current[day]);
+        current.selectedHours.forEach(hour => { pricing[hour] = setting; });
+        updatedGroup[day] = pricing;
+      };
+      if (target === 'weekday' || target === 'closed') updateDay('weekdayPricing');
+      if (target === 'saturday' || target === 'closed') updateDay('saturdayPricing');
+      if (target === 'sunday' || target === 'closed') updateDay('sundayPricing');
+      return updatedGroup;
+    });
   };
 
   const handleSave = async () => {
     const safeName = typeof name === 'string' ? name.trim() : '';
-    if (!name.trim() || courtNames.length === 0) return alert('請填寫場地名稱，並至少新增一個場地選項！');
+    const courtNames = Array.from(new Set(pricingGroups.flatMap(group => group.courts)));
+    if (!safeName || courtNames.length === 0) return alert('請填寫場地名稱，並至少新增一個場地選項！');
+    const defaultGroup = pricingGroups[0] || createPricingGroup();
+    const courtPricing: Record<string, CourtPricing> = {};
+    pricingGroups.forEach(group => {
+      const groupPricing: CourtPricing = {
+        weekdayPricing: normalizeDayPricing(group.weekdayPricing),
+        saturdayPricing: normalizeDayPricing(group.saturdayPricing),
+        sundayPricing: normalizeDayPricing(group.sundayPricing),
+      };
+      group.courts.forEach(court => { courtPricing[court] = groupPricing; });
+    });
     
     // ✨ 加上了強力防呆：確保就算是 undefined 也會被轉成空字串，不會觸發 .trim() 當機
     const venueData = { 
-      name: (name || '').trim(), 
+      name: safeName,
       mapUrl: (mapUrl || '').trim(), 
       bookingUrl: (bookingUrl || '').trim(), 
       parkingNote: typeof parkingNote === 'string' ? parkingNote.trim() : '', 
       bookingNote: typeof bookingNote === 'string' ? bookingNote.trim() : '',
-      courtNames, 
-      maxCourts: courtNames.length, 
-      weekdayPricing, saturdayPricing, sundayPricing 
+      courts: courtNames,
+      courtNames,
+      maxCourts: courtNames.length,
+      weekdayPricing: normalizeDayPricing(defaultGroup.weekdayPricing),
+      saturdayPricing: normalizeDayPricing(defaultGroup.saturdayPricing),
+      sundayPricing: normalizeDayPricing(defaultGroup.sundayPricing),
+      courtPricing,
     };
     
     if (editingId) await updateDoc(doc(db, 'venues', editingId), venueData);
@@ -223,7 +325,7 @@ export default function AdminPage() {
 
   const getSummaryBlocks = (venue: any) => {
     const blocks = []; let currentBlock: any = null;
-    const wDay = venue.weekdayPricing || getEmptyDayPricing(); const sat = venue.saturdayPricing || venue.weekendPricing || getEmptyDayPricing(); const sun = venue.sundayPricing || venue.weekendPricing || getEmptyDayPricing();
+    const wDay = normalizeDayPricing(venue.weekdayPricing); const sat = normalizeDayPricing(venue.saturdayPricing || venue.weekendPricing); const sun = normalizeDayPricing(venue.sundayPricing || venue.weekendPricing);
 
     for (let i = 0; i < 24; i++) {
       const hash = `${wDay[i].isOpen}-${wDay[i].price}-${sat[i].isOpen}-${sat[i].price}-${sun[i].isOpen}-${sun[i].price}`;
@@ -237,7 +339,7 @@ export default function AdminPage() {
 
   const getPriceExtremes = (venue: any) => {
     let prices: number[] = [];
-    const collect = (dayArr: any[]) => dayArr?.forEach(h => { if (h.isOpen && h.price > 0) prices.push(h.price); });
+    const collect = (dayArr: any) => normalizeDayPricing(dayArr).forEach(h => { if (h.isOpen && h.price > 0) prices.push(h.price); });
     collect(venue.weekdayPricing); collect(venue.saturdayPricing || venue.weekendPricing); collect(venue.sundayPricing || venue.weekendPricing);
     if (prices.length === 0) return { min: 0, max: 0 };
     return { min: Math.min(...prices), max: Math.max(...prices) };
@@ -492,37 +594,75 @@ export default function AdminPage() {
                       <input type="text" value={bookingNote} onChange={e => setBookingNote(e.target.value)} placeholder="例: 需先到櫃台報電話換證" className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm text-gray-800 font-bold focus:outline-none focus:border-emerald-400" />
                     </div>
                 </div>
-                <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100">
-                  <label className="block text-xs font-bold text-gray-500 mb-2">場地選項 (至少新增一個)</label>
-                  <div className="flex space-x-2 mb-3"><input type="text" value={newCourtInput} onChange={e => setNewCourtInput(e.target.value)} onKeyPress={e => e.key === 'Enter' && handleAddCourt()} placeholder="輸入名稱(例:A場)" className="flex-1 bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-400" /><button onClick={handleAddCourt} className="bg-gray-800 text-white font-bold px-4 py-2 rounded-lg text-sm active:scale-95">加入</button></div>
-                  <div className="flex flex-wrap gap-2">{courtNames.map(court => (<div key={court} className="flex items-center bg-white border border-emerald-200 text-emerald-700 px-3 py-1.5 rounded-lg text-sm font-bold shadow-sm">{court} <button onClick={() => handleRemoveCourt(court)} className="ml-2 text-emerald-300 hover:text-emerald-500">✕</button></div>))}</div>
-                </div>
-                <div>
-                  <label className="block text-sm font-bold text-emerald-700 mb-3 flex items-center"><span className="mr-1">🕒</span> 24小時費率選取面板</label>
-                  <div className="sticky top-0 z-10 bg-white/95 backdrop-blur-md pt-2 pb-4 border-b border-gray-100 mb-2 space-y-3">
-                    <div className="flex justify-between items-center"><span className="text-xs font-bold text-gray-500">已選取 <span className="text-emerald-600 text-base">{selectedHours.length}</span> 時段</span><div className="flex space-x-1"><button onClick={selectDaytime} className="text-[10px] bg-gray-100 text-gray-600 px-2 py-1 rounded">白天 06-16</button><button onClick={selectNight} className="text-[10px] bg-gray-100 text-gray-600 px-2 py-1 rounded">晚上 17-23</button><button onClick={selectAll} className="text-[10px] bg-gray-100 text-gray-600 px-2 py-1 rounded">全選</button><button onClick={clearSelection} className="text-[10px] bg-red-50 text-red-500 px-2 py-1 rounded">清除</button></div></div>
-                    <div className="flex items-center space-x-1.5">
-                      <div className="relative w-[28%] shrink-0"><span className="absolute left-2 top-2 text-gray-400 font-bold text-xs">$</span><input type="number" value={batchPrice} onChange={e => setBatchPrice(e.target.value ? Number(e.target.value) : '')} placeholder="金額" className="w-full bg-gray-50 border border-gray-200 rounded-lg pl-6 pr-1 py-2 text-sm font-bold focus:outline-none focus:border-emerald-400" /></div>
-                      <button onClick={() => applyPricing('weekday')} className="flex-1 bg-blue-50 text-blue-700 border border-blue-200 text-xs font-bold py-2.5 rounded-lg active:scale-95">平日</button>
-                      <button onClick={() => applyPricing('saturday')} className="flex-1 bg-orange-50 text-orange-700 border border-orange-200 text-xs font-bold py-2.5 rounded-lg active:scale-95">週六</button>
-                      <button onClick={() => applyPricing('sunday')} className="flex-1 bg-red-50 text-red-700 border border-red-200 text-xs font-bold py-2.5 rounded-lg active:scale-95">週日</button>
-                      <button onClick={() => applyPricing('closed')} className="w-9 bg-gray-100 text-gray-400 text-xs font-bold py-2.5 rounded-lg active:scale-95 border border-gray-200 shrink-0">✕</button>
-                    </div>
-                  </div>
-                  <div className="border border-gray-200 rounded-xl overflow-hidden shadow-sm bg-white text-xs">
-                    <div className="flex bg-gray-100 border-b border-gray-200 font-bold text-gray-500"><div className="w-[20%] py-2 text-center border-r border-gray-200">時間</div><div className="flex-1 py-2 text-center text-blue-700 border-r border-gray-200">平日</div><div className="flex-1 py-2 text-center text-orange-600 border-r border-gray-200">週六</div><div className="flex-1 py-2 text-center text-red-600">週日</div></div>
-                    {Array.from({length: 24}).map((_, i) => {
-                      const isSelected = selectedHours.includes(i); const wDay = weekdayPricing[i]; const sat = saturdayPricing[i]; const sun = sundayPricing[i];
-                      return (
-                        <div key={i} onClick={() => toggleHourSelection(i)} className={`flex border-b border-gray-100 cursor-pointer transition-colors ${isSelected ? 'bg-blue-50/70' : 'bg-white hover:bg-gray-50'}`}>
-                          <div className={`w-[20%] py-2.5 text-center font-bold border-r border-gray-100 flex items-center justify-center space-x-1 ${isSelected ? 'text-blue-600' : 'text-gray-500'}`}>{isSelected && <div className="w-1.5 h-1.5 bg-blue-500 rounded-full"></div>}<span>{i}</span></div>
-                          <div className={`flex-1 py-2.5 text-center border-r border-gray-100 font-bold ${wDay.isOpen ? 'text-gray-700' : 'text-gray-300'}`}>{wDay.isOpen ? `$${wDay.price}` : '❌'}</div>
-                          <div className={`flex-1 py-2.5 text-center border-r border-gray-100 font-bold ${sat.isOpen ? 'text-gray-700' : 'text-gray-300'}`}>{sat.isOpen ? `$${sat.price}` : '❌'}</div>
-                          <div className={`flex-1 py-2.5 text-center font-bold ${sun.isOpen ? 'text-gray-700' : 'text-gray-300'}`}>{sun.isOpen ? `$${sun.price}` : '❌'}</div>
+                <div className="space-y-5">
+                  {pricingGroups.map((group, groupIndex) => (
+                    <section key={group.id} className="rounded-2xl border-2 border-emerald-100 bg-white p-4 shadow-sm space-y-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h4 className="font-bold text-gray-800">{groupIndex === 0 ? '第 1 組場地與費率' : `第 ${groupIndex + 1} 組場地與費率`}</h4>
+                          <p className="mt-0.5 text-[11px] text-gray-500">此組場地共用下方設定的費率</p>
                         </div>
-                      );
-                    })}
-                  </div>
+                        {groupIndex > 0 && (
+                          <button type="button" onClick={() => setPricingGroups(previous => previous.filter(item => item.id !== group.id))} className="rounded-lg border border-red-100 bg-red-50 px-2.5 py-1.5 text-[11px] font-bold text-red-600">刪除此組</button>
+                        )}
+                      </div>
+                      <div className="rounded-xl bg-gray-50 p-3">
+                        <label className="mb-2 block text-xs font-bold text-gray-600">場地名稱（可用逗號一次輸入多個）</label>
+                        <div className="mb-3 flex space-x-2">
+                          <input type="text" value={group.courtInput} onChange={event => updatePricingGroup(group.id, current => ({ ...current, courtInput: event.target.value }))} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); handleAddCourt(group.id); } }} placeholder="例如：1, 2, 3" className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-800 focus:outline-none focus:border-emerald-400" />
+                          <button type="button" onClick={() => handleAddCourt(group.id)} className="rounded-lg bg-gray-800 px-4 py-2 text-sm font-bold text-white active:scale-95">加入</button>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {group.courts.map(court => (
+                            <span key={court} className="flex items-center rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-sm font-bold text-emerald-700 shadow-sm">
+                              {court}<button type="button" onClick={() => handleRemoveCourt(group.id, court)} className="ml-2 text-emerald-400 hover:text-red-500" aria-label={`刪除場地 ${court}`}>×</button>
+                            </span>
+                          ))}
+                          {group.courts.length === 0 && <span className="text-xs text-gray-400">尚未加入場地名稱</span>}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="mb-3 flex items-center text-sm font-bold text-emerald-700"><span className="mr-1">🕒</span>24 小時費率設定</label>
+                        <div className="sticky top-0 z-10 mb-2 space-y-3 border-b border-gray-100 bg-white/95 pt-2 pb-4 backdrop-blur-md">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-bold text-gray-500">已選取 <span className="text-base text-emerald-600">{group.selectedHours.length}</span> 時段</span>
+                            <div className="flex space-x-1">
+                              <button type="button" onClick={() => selectGroupHours(group.id, Array.from({ length: 12 }, (_, i) => i + 6))} className="rounded bg-gray-100 px-2 py-1 text-[10px] text-gray-600">白天 06-17</button>
+                              <button type="button" onClick={() => selectGroupHours(group.id, Array.from({ length: 6 }, (_, i) => i + 18))} className="rounded bg-gray-100 px-2 py-1 text-[10px] text-gray-600">晚上 18-23</button>
+                              <button type="button" onClick={() => selectGroupHours(group.id, Array.from({ length: 24 }, (_, i) => i))} className="rounded bg-gray-100 px-2 py-1 text-[10px] text-gray-600">全選</button>
+                              <button type="button" onClick={() => selectGroupHours(group.id, [])} className="rounded bg-red-50 px-2 py-1 text-[10px] text-red-500">清除</button>
+                            </div>
+                          </div>
+                          <div className="flex items-center space-x-1.5">
+                            <div className="relative w-[28%] shrink-0"><span className="absolute left-2 top-2 text-xs font-bold text-gray-400">$</span><input type="number" value={group.batchPrice} onChange={event => updatePricingGroup(group.id, current => ({ ...current, batchPrice: event.target.value ? Number(event.target.value) : '' }))} placeholder="金額" className="w-full rounded-lg border border-gray-200 bg-gray-50 py-2 pl-6 pr-1 text-sm font-bold focus:outline-none focus:border-emerald-400" /></div>
+                            <button type="button" onClick={() => applyGroupPricing(group.id, 'weekday')} className="flex-1 rounded-lg border border-blue-200 bg-blue-50 py-2.5 text-xs font-bold text-blue-700 active:scale-95">平日</button>
+                            <button type="button" onClick={() => applyGroupPricing(group.id, 'saturday')} className="flex-1 rounded-lg border border-orange-200 bg-orange-50 py-2.5 text-xs font-bold text-orange-700 active:scale-95">週六</button>
+                            <button type="button" onClick={() => applyGroupPricing(group.id, 'sunday')} className="flex-1 rounded-lg border border-red-200 bg-red-50 py-2.5 text-xs font-bold text-red-700 active:scale-95">週日</button>
+                            <button type="button" onClick={() => applyGroupPricing(group.id, 'closed')} className="w-9 shrink-0 rounded-lg border border-gray-200 bg-gray-100 py-2.5 text-xs font-bold text-gray-500 active:scale-95">✕</button>
+                          </div>
+                        </div>
+                        <div className="overflow-hidden rounded-xl border border-gray-200 bg-white text-xs shadow-sm">
+                          <div className="flex border-b border-gray-200 bg-gray-100 font-bold text-gray-500"><div className="w-[20%] border-r border-gray-200 py-2 text-center">時間</div><div className="flex-1 border-r border-gray-200 py-2 text-center text-blue-700">平日</div><div className="flex-1 border-r border-gray-200 py-2 text-center text-orange-600">週六</div><div className="flex-1 py-2 text-center text-red-600">週日</div></div>
+                          {Array.from({ length: 24 }, (_, hour) => {
+                            const selected = group.selectedHours.includes(hour);
+                            const weekday = group.weekdayPricing[hour] || { isOpen: false, price: 0 };
+                            const saturday = group.saturdayPricing[hour] || { isOpen: false, price: 0 };
+                            const sunday = group.sundayPricing[hour] || { isOpen: false, price: 0 };
+                            return (
+                              <div key={hour} onClick={() => toggleGroupHour(group.id, hour)} className={`flex cursor-pointer border-b border-gray-100 transition-colors ${selected ? 'bg-blue-50/70' : 'bg-white hover:bg-gray-50'}`}>
+                                <div className={`flex w-[20%] items-center justify-center space-x-1 border-r border-gray-100 py-2.5 text-center font-bold ${selected ? 'text-blue-600' : 'text-gray-500'}`}>{selected && <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />}<span>{hour}</span></div>
+                                <div className={`flex-1 border-r border-gray-100 py-2.5 text-center font-bold ${weekday.isOpen ? 'text-gray-700' : 'text-gray-300'}`}>{weekday.isOpen ? `$${weekday.price}` : '❌'}</div>
+                                <div className={`flex-1 border-r border-gray-100 py-2.5 text-center font-bold ${saturday.isOpen ? 'text-gray-700' : 'text-gray-300'}`}>{saturday.isOpen ? `$${saturday.price}` : '❌'}</div>
+                                <div className={`flex-1 py-2.5 text-center font-bold ${sunday.isOpen ? 'text-gray-700' : 'text-gray-300'}`}>{sunday.isOpen ? `$${sunday.price}` : '❌'}</div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </section>
+                  ))}
+                  <button type="button" onClick={() => setPricingGroups(previous => [...previous, createPricingGroup()])} className="w-full rounded-2xl border-2 border-dashed border-emerald-300 bg-emerald-50 px-4 py-4 text-sm font-extrabold text-emerald-700 shadow-sm transition-colors hover:bg-emerald-100 active:scale-[0.99]">＋ 新增其他場地與費率</button>
                 </div>
               </div>
             </div>
