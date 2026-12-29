@@ -1095,12 +1095,7 @@ export default function CalendarPage() {
             const hasSignedUp = dayEntries.some(isIn);
             const isBooked = teams.length > 0;
             const signedTeam = teams.some(t => isIn(t.data));
-            const isMultiTeam = teams.length > 1;
             const poolCount = (dayEntries[0].players || []).reduce((n: number, p: any) => n + (p.count || 1), 0);
-            const dayData: any = teams[0]?.data || {};
-            const isDropInDay = teams.length === 1 && getEventType(dayData) === 'dropIn';
-            const dayRange = teams.length === 1 && !isDropInDay ? getOverallRange(dayData) : null;
-            const venueShort = dayData.venue?.name?.substring(0, 3);
             const isMultiSelected = multiSelectedDates.includes(dateStr);
 
             return (
@@ -1129,9 +1124,7 @@ export default function CalendarPage() {
                   ${hasSignedUp && !isMultiSelectMode ? 'bg-blue-50/50' : ''}
                   ${isPast ? 'opacity-60 grayscale' : ''}
                   ${isMultiSelectMode && isMultiSelected ? 'bg-blue-100 border-2 border-blue-500 shadow-inner' : ''}
-                  ${!isMultiSelectMode && signedTeam && !isDropInDay && !isMultiTeam ? 'ring-2 ring-emerald-400' : ''}
-                  ${!isMultiSelectMode && (!signedTeam || isMultiTeam) && !isDropInDay ? 'border-2 border-transparent' : ''}
-                  ${!isMultiSelectMode && isDropInDay ? `border-2 border-dashed ${hasSignedUp ? 'border-emerald-400' : 'border-orange-400'}` : ''}
+                  ${!isMultiSelectMode ? 'border-2 border-transparent' : ''}
                 `}
               >
                 {/* ✨ 多選模式的打勾符號 */}
@@ -1151,47 +1144,25 @@ export default function CalendarPage() {
                 </div>
                 
                 {/* 2. 全新排版：時間(大) ➔ 場地(中) ➔ 人數(小) (保留你原本的設定) */}
-                <div className={`flex flex-col items-center justify-center w-full ${isMultiTeam ? 'space-y-0.5' : 'space-y-1'}`}>
-                  {/* 多團：每團一個圓框（依時間排序）：時段／球場／人數 */}
-                  {isMultiTeam && teams.map(t => (
+                <div className="flex flex-col items-center justify-center w-full space-y-0.5">
+                  {/* 每團一個圓框（依時間排序）：時段／球場／人數 */}
+                  {teams.map(t => (
                     <span
                       key={t.id}
                       className={`w-full flex flex-col items-center rounded-lg border py-0.5 text-[9px] leading-[11px] tracking-tighter whitespace-nowrap overflow-hidden ${getEventType(t.data) === 'dropIn' ? 'border-dashed' : ''} ${isIn(t.data) ? 'bg-emerald-50 border-emerald-400' : 'bg-orange-50 border-orange-300'}`}
                     >
                       <span className="font-extrabold text-blue-700">{teamTimeLabel(t.data)}</span>
                       <span className="font-bold text-emerald-700">{t.data.venue?.name?.substring(0, 3)}</span>
-                      <span className="font-bold text-gray-500 flex items-center">👤{(t.data.players || []).reduce((n: number, p: any) => n + (p.count || 1), 0)}{t.data.isPrivate && <LockIcon className="ml-0.5" />}</span>
+                      <span className="font-bold text-gray-500 flex items-center">👤{(t.data.players || []).reduce((n: number, p: any) => n + (p.count || 1), 0)}{t.data.isPrivate && <LockIcon className="ml-0.5" />}{isIn(t.data) && currentFullUser?.avatar && <span className="ml-0.5">{currentFullUser.avatar}</span>}</span>
                     </span>
                   ))}
-                  {isDropInDay && typeof dayData.dropInStart === 'string' && typeof dayData.dropInEnd === 'string' && (
-                    <>
-                      <span className="text-[10px] text-blue-700 font-extrabold tracking-tighter leading-none">
-                        {fmtClockCompact(dayData.dropInStart)}-{fmtClockCompact(dayData.dropInEnd, true)}
-                      </span>
-                      <span className="text-[10px] text-emerald-700 font-bold whitespace-nowrap overflow-hidden leading-none">
-                        {venueShort}
-                      </span>
-                    </>
-                  )}
-                  {dayRange && (
-                    <>
-                      <span className="text-xs text-blue-700 font-extrabold tracking-tighter leading-none">
-                        {fmtRange(dayRange)}
-                      </span>
-                      <span className="text-[10px] text-emerald-700 font-bold whitespace-nowrap overflow-hidden leading-none">
-                        {venueShort}
-                      </span>
-                    </>
-                  )}
-                  
-                  {/* 下方原本顯示人數的區塊維持不動 */}
-                  {isMultiTeam ? (
+                  {/* 有團時各圓框已有人數，這裡只顯示報名池；沒有團時顯示報名人數 */}
+                  {isBooked ? (
                     poolCount > 0 && <span className="text-[9px] leading-none font-bold text-gray-500">💬{poolCount}</span>
-                  ) : totalPlayers > 0 || dayData.isPrivate ? (
+                  ) : totalPlayers > 0 ? (
                     <span className={`text-[10px] font-bold leading-none flex items-center justify-center mt-1 ${hasSignedUp ? 'text-gray-700' : 'text-gray-500'}`}>
                       <span>👤</span>
                       <span className="ml-0.5">{totalPlayers}</span>
-                      {dayData.isPrivate && <LockIcon className="ml-0.5" />}
                       
                       {/* 如果自己有報名，就在旁邊加上自己的頭像 */}
                       {hasSignedUp && currentFullUser?.avatar && (
