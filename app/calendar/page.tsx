@@ -1180,18 +1180,18 @@ export default function CalendarPage() {
       {/* ✨ 底部狀態區：平常顯示圖例，連續報名時切換成設定面板 */}
       <div className="w-full max-w-md mt-5 px-2">
         {!isMultiSelectMode ? (
-          <div className="flex items-center justify-between">
-            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-gray-500 font-medium">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-x-2 gap-y-1 text-[10px] text-gray-500 font-medium">
               <span className="flex items-center"><div className="w-2 h-2 bg-blue-500 rounded-full mr-1"></div> 已報名</span>
               <span className="flex items-center"><div className="w-2 h-2 bg-orange-400 rounded-full mr-1"></div> 已成團</span>
               <span className="flex items-center"><div className="w-2 h-2 bg-emerald-500 rounded-full mr-1"></div> 報名＋成團</span>
-              <span className="flex items-center"><div className="w-3 h-2 border border-dashed border-gray-500 rounded-sm mr-1"></div> 虛線＝臨打團</span>
+              <span className="flex items-center"><div className="w-3 h-2 border border-dashed border-gray-500 rounded-sm mr-1"></div> 臨打</span>
             </div>
             <button 
               onClick={() => setIsMultiSelectMode(true)} 
-              className="text-sm bg-blue-50 text-blue-600 font-extrabold px-4 py-2 rounded-xl shadow-sm active:scale-95 transition-transform border border-blue-200 flex items-center"
+              className="shrink-0 whitespace-nowrap text-xs bg-blue-50 text-blue-600 font-extrabold px-2.5 py-1.5 rounded-lg shadow-sm active:scale-95 transition-transform border border-blue-200 flex items-center"
             >
-              <span className="mr-1.5 text-lg">✅</span> 連續報名
+              <span className="mr-1">✅</span>連續報名
             </button>
           </div>
         ) : (
