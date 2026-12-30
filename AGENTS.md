@@ -23,6 +23,8 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   * `users`：管理員以欄位 `isAdmin: true` 判斷（目前為星花與威廷，需在 Firestore 手動設定），不再依頭像判斷。
   * `venues`：
     * 備註拆分為 `parkingNote`（停車備註）與 `bookingNote`（一般預約備註），不再使用舊的單一 `note` 欄位。
+    * `venueType?: 'rental' | 'dropIn'`：球場類型（包場／臨打團），沒有此欄位視為包場（`getVenueType`）。
+    * `dropInSessions?: { id, days, start, end, price, note }[]`：臨打球場的每週固定球敘時段。`days` 同 `Date.getDay()`（0＝週日），`start`／`end` 為 `"HH:mm"`（30 分鐘間隔，午夜結束 `"24:00"`），`price: null` 代表免費，`note` 為自由填寫的多行文字（含各場地用途，**不可寫死在程式裡**）。共用邏輯在 `app/lib/dropIn.ts`，時段表元件為 `app/lib/DropInSchedule.tsx`。
     * 預設費率保留球場層級的 `weekdayPricing`、`saturdayPricing`、`sundayPricing`。
     * 場地獨立費率使用可選欄位 `courtPricing`（以場地名稱為 key，存放該場地的平日、週六、週日 24 小時費率）；未設專屬費率時自動退回使用球場預設費率，向下相容舊資料。
   * `walletTransactions`（金卡儲值）：一筆交易一份文件。欄位 `userId`、`date`（`YYYY-MM-DD`）、`amount`（非零整數，正＝加值、負＝扣款）、`category`（`'topup'` 加值儲值金／`'venue'` 球場／`'meal'` 餐費／`'other'` 其他；加值＋可選 topup（預設）／餐費／其他，扣款－可選 venue／meal（預設）／other，球場只有扣款才有）、`note`、`eventDate?`（自動扣款／退回才有，對應 events Document ID）、`createdBy`、`createdAt`（毫秒數）。餘額＝該使用者所有 `amount` 加總（`getWalletBalance`，不存快取），允許負數。球友只監聽自己的（`where('userId','==',自己)`），管理員監聽全部。
@@ -56,6 +58,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 * **登入**：一律要登入（`/calendar` 未登入導回首頁）。點頭像即登入；管理員另需 PIN（`ADMIN_PIN`），通過後記在 `localStorage`（`ADMIN_PIN_KEY`），`/admin` 只給通過 PIN 的管理員。
 * **一天多團**：
   * 月曆每一團一個圓框（時段／球場／人數，依開始時間，全部顯示，格子高度自動拉長），只有 1 團也相同。
+  * 點月曆格裡的某個圓框直接開啟那一團；點格子其他地方開預設團。
   * 當日面板上方為團的切換列＋「💬 報名池」＋「＋ 再開一團」。
   * 當天第一個公開團開團時接收報名池的人；之後的團與私人團從零開始。
   * 連續報名：當天 1 團就加入、0 團進報名池、多團略過並提示。
@@ -66,6 +69,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   * **這只是畫面上的隱藏**：本專案沒有 Firebase Auth 與安全規則（使用者決定，球友都是熟人），不可宣稱有後端權限保護。
 * **管理員（Admin）代管權限**：管理員判斷為 `currentFullUser.isAdmin === true`（星花與威廷權限完全相同，含 ⚙️ 後台入口）。只要登入者具備管理員權限，即便不是該場次的主揪（`host`），仍可執行代報名（含選擇報名人數 `count`）、代取消任何球友報名、代切換任何球友的付款狀態（`hasPaid`）以及調整球友打球時段（`playRange`）。主揪（該場次 `host`）同樣可調整球友打球時段；一般球友看不到時段選單。
 * **後台場地與費率設定（`app/admin/page.tsx`）**：
+  * 先選球場類型（預設包場）。包場顯示費率群組卡片，至少要有一個場地；臨打團改顯示「固定球敘時段」清單（可複製／刪除），不需要場地編號，每個時段至少勾一天。切換類型不清除另一邊已填的資料。
   * 採用「場地名稱＋24 小時費率」綁定的群組卡片（`pricingGroups`），可透過「＋」按鈕新增多組不同價格的場地。
   * 儲存時自動合併場地至 `courts`、第 1 組寫入預設費率、各場地對應寫入 `courtPricing`；載入編輯時自動還原分組。
 * **開團計價與支援跨夜訂場（`app/calendar/page.tsx`）**：
@@ -81,7 +85,10 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   * 「全程每人」顯示值為 `fullFee`；所有結算／收款統計（已收、尚缺、核銷金額、催款訊息）必須使用 `getFeeInfo(event).getPlayerFee(p)`，不可再用單一均分金額。
 * **時間顯示（24 取代 0）**：只改顯示不改計算。`fmtHour`：開始為 0 顯示 0，其餘 24 的倍數顯示 24（`h === 0 ? 0 : (h % 24 === 0 ? 24 : h % 24)`）。場地時段顯示、月曆格、提醒訊息整體時間一律走 `normCourtRange`／`getOverallRange`，不可直接用原始 `start`/`end` 取 min/max；判斷時間是否存在用 `!= null`，不可用 `||` 或 truthy（會把 0 誤判）。
 * **臨打團（`eventType === 'dropIn'`）**：
-  * 入口：開團選完球場後，場地選項多一個「🏓 臨打團」，開團時手填每人單價與 30 分鐘間隔的開始／結束時間（`<select>` 需 iOS 樣式）。
+  * 入口（包場球場）：開團選完球場後，場地選項多一個「🏓 臨打團」，開團時手填每人單價與 30 分鐘間隔的開始／結束時間（`<select>` 需 iOS 樣式）。
+  * 入口（臨打球場）：不顯示場地勾選，只列出所選球場在該星期幾的固定時段與備註；只有一場自動帶入，兩場以上由主揪點選，當天沒有時段可手填。帶入後仍可改。
+  * 固定時段只用來帶入開團表單，**不自動在月曆上開團**。
+  * 月曆下方「場地資訊」展開時，臨打球場顯示整週時段表，不顯示價目表。
   * 球友自行付款給場館、不對帳：`getFeeInfo`、已收／尚缺、核銷、`getPaymentMsg`（討債鈕）、`hostPrice`／`computeHourCosts`、付款切換、`$金額`、時段選單、主揪收款資訊一律不顯示／不計算；個人儀表板的對帳單只列包場。名單只顯示人數；管理員／主揪代報名、代取消仍有效。
   * `getReminderMsg`：時間用臨打團開始／結束，地點行寫「臨打團」（不寫場地號碼），並多一行 `💵 每人 $XXX（現場自付）`，本團備註之後固定加一行 `📝 備註：臨打團請自行點連結報名`（置於地點行之後、停車備註之前）。
 * **月曆顏色與框線**：🔵 藍點＝有報名但尚無球場；🟠 橘＝已開團、使用者未報名（包場與臨打團皆是）；🟢 綠＝有報名且已開團。框線畫在每團的圓框上（不在整格）：包場為實線框；臨打團為虛線框（綠＝已報名、橘＝未報名）。圖例的虛線框標示為「臨打」，詳情面板標示「🏓 臨打團」。

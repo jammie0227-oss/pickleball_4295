@@ -6,6 +6,8 @@ import { db } from '../firebase';
 import { useRouter } from 'next/navigation';
 import { ADMIN_PIN_KEY, buildRefund, canSeeEvent, getEventDate, getPool, getStartMinutes, getTeams, stripPayment, type EventMap } from '../lib/events';
 import { releaseTeam } from '../lib/releaseTeam';
+import { DAY_NAMES, DROPIN_END_OPTIONS, DROPIN_START_OPTIONS, fmtClock, getSessionsForDate, getVenueType, type DropInSession } from '../lib/dropIn';
+import DropInSchedule from '../lib/DropInSchedule';
 
 const ANIMAL_OPTIONS = [
   // 🐾 動物與海洋世界
@@ -111,19 +113,6 @@ const getOverallRange = (event: any): { s: number; e: number } | null => {
 type EventType = 'rental' | 'dropIn';
 const getEventType = (event: any): EventType => (event?.eventType === 'dropIn' ? 'dropIn' : 'rental');
 
-// 臨打團時間（"HH:mm"，30 分鐘間隔）
-const HALF_HOUR_OPTIONS: string[] = Array.from({ length: 48 }, (_, i) => `${String(Math.floor(i / 2)).padStart(2, '0')}:${i % 2 ? '30' : '00'}`);
-const DROPIN_START_OPTIONS: string[] = HALF_HOUR_OPTIONS;
-const DROPIN_END_OPTIONS: string[] = [...HALF_HOUR_OPTIONS.slice(1), '24:00'];
-// 顯示用：結束 00:00 / 24:00 顯示成 24:00，開始 00:00 顯示 0:00
-const fmtClock = (t: unknown, isEnd = false): string => {
-  if (typeof t !== 'string') return '';
-  const [h, m] = t.split(':');
-  const hh = Number(h);
-  if (!Number.isFinite(hh) || m === undefined) return t;
-  if (isEnd && hh % 24 === 0 && m === '00') return '24:00';
-  return `${hh}:${m}`;
-};
 const fmtClockCompact = (t: unknown, isEnd = false) => fmtClock(t, isEnd).replace(/:00$/, '');
 
 // 團的時段短標籤（多團時用來辨識）
@@ -458,6 +447,11 @@ export default function CalendarPage() {
   const isCreatingTeam = isSettingHost && !isEditingHost;
   const hasSignedUpSelected = (selectedDayData.players || []).some((user: any) => user.id === currentUser.id);
   const isPastSelected = selectedDateStr ? new Date(selectedDateStr) < todayObj : false;
+  const hostVenueData = venues.find(v => v.id === hostVenue);
+  const isDropInVenueForm = getVenueType(hostVenueData) === 'dropIn';
+  const hostSessions = isDropInVenueForm && selectedDateStr ? getSessionsForDate(hostVenueData, selectedDateStr) : [];
+  // 臨打球場不顯示場地勾選；舊的包場團（球場後來改成臨打）編輯時仍照包場顯示
+  const hideCourtPicker = isDropInVenueForm && hostMode === 'dropIn';
   const selectedTotalPlayers = (selectedDayData.players || []).reduce((sum: number, p: any) => sum + (p.count || 1), 0);
   const myRecord = (selectedDayData.players || []).find((p: any) => p.id === currentUser.id);
   const myCount = myRecord ? (myRecord.count || 1) : 0;
@@ -658,6 +652,7 @@ export default function CalendarPage() {
 
     if (hostMode === 'dropIn') {
       if (!selectedVenueData) return alert('請先選擇球場！');
+      if (!dropInStart || !dropInEnd) return alert('請選擇臨打時段！');
       const price = Number(dropInPriceInput);
       if (dropInPriceInput.trim() === '' || !Number.isFinite(price) || price < 0) return alert('請輸入每人單價！');
       if (dropInStart === dropInEnd) return alert('開始與結束時間不能相同！');
@@ -710,18 +705,33 @@ export default function CalendarPage() {
     setIsSettingHost(false);
   };
 
-  // 開新團：重設表單（預設包場），並確保有選到球場
+  const applySession = (session: DropInSession) => {
+    setDropInStart(session.start);
+    setDropInEnd(session.end);
+    setDropInPriceInput(String(session.price ?? 0));
+  };
+
+  // 選球場：臨打球場帶入當天的固定時段（只有一場自動選好，多場讓主揪點選）
+  const applyVenue = (venueId: string) => {
+    const venue = venues.find(v => v.id === venueId);
+    const isDropInVenue = getVenueType(venue) === 'dropIn';
+    const sessions = isDropInVenue ? getSessionsForDate(venue, selectedDateStr || '') : [];
+    setHostVenue(venueId);
+    setHostCourtsInfo([]);
+    setHostMode(isDropInVenue ? 'dropIn' : 'rental');
+    if (sessions.length === 1) return applySession(sessions[0]);
+    setDropInPriceInput('');
+    setDropInStart(sessions.length > 1 ? '' : '19:00');
+    setDropInEnd(sessions.length > 1 ? '' : '21:00');
+  };
+
+  // 開新團：重設表單，依球場類型決定包場或臨打
   const openNewHost = () => {
     setIsEditingHost(false);
     setHostIsPrivate(false);
     setHostNote('');
     setManualPrice(null);
-    setHostMode('rental');
-    setDropInPriceInput('');
-    setDropInStart('19:00');
-    setDropInEnd('21:00');
-    setHostCourtsInfo([]);
-    setHostVenue(hostVenue || venues[0]?.id || '');
+    applyVenue(venues.some(v => v.id === hostVenue) ? hostVenue : venues[0]?.id || '');
     setIsSettingHost(true);
   };
 
@@ -1149,6 +1159,11 @@ export default function CalendarPage() {
                   {teams.map(t => (
                     <span
                       key={t.id}
+                      onClick={e => {
+                        if (isMultiSelectMode) return; // 連續報名：交給整格的勾選
+                        e.stopPropagation();
+                        setSelectedDateStr(dateStr); setSelectedEventId(t.id); setIsSettingHost(false);
+                      }}
                       className={`w-full flex flex-col items-center rounded-lg border py-0.5 text-[9px] leading-[11px] tracking-tighter whitespace-nowrap overflow-hidden ${getEventType(t.data) === 'dropIn' ? 'border-dashed' : ''} ${isIn(t.data) ? 'bg-emerald-50 border-emerald-400' : 'bg-orange-50 border-orange-300'}`}
                     >
                       <span className="font-extrabold text-blue-700">{teamTimeLabel(t.data)}</span>
@@ -1258,7 +1273,13 @@ export default function CalendarPage() {
                   </div>
                 </div>
 
-                {isExpanded && (
+                {isExpanded && getVenueType(venue) === 'dropIn' && (
+                  <div className="mt-4 pt-4 border-t border-gray-100 animate-in slide-in-from-top-2">
+                    <DropInSchedule venue={venue} />
+                  </div>
+                )}
+
+                {isExpanded && getVenueType(venue) === 'rental' && (
                   <div className="mt-4 pt-4 border-t border-gray-100 animate-in slide-in-from-top-2">
                     {pricingGroups.length > 1 && (
                       <div className="mb-2 text-[11px] sm:text-xs font-bold text-gray-600">
@@ -1481,11 +1502,36 @@ export default function CalendarPage() {
                     </button>
                     <div>
                       <label className="block text-xs font-bold text-gray-500 mb-1.5">選擇球場</label>
-                      <select value={hostVenue} onChange={e => { setHostVenue(e.target.value); setHostCourtsInfo([]); }} className="w-full text-gray-900 bg-white opacity-100 border border-gray-200 rounded-xl px-3 py-2.5 text-sm font-medium focus:outline-none">
+                      <select value={hostVenue} onChange={e => applyVenue(e.target.value)} className="w-full text-gray-900 bg-white opacity-100 border border-gray-200 rounded-xl px-3 py-2.5 text-sm font-medium focus:outline-none">
                         {venues.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
                       </select>
                     </div>
 
+                    {hideCourtPicker && (
+                      <div>
+                        <label className="block text-xs font-bold text-gray-500 mb-1.5">週{DAY_NAMES[selectedDateObj.getDay()]}臨打時段</label>
+                        {hostSessions.length === 0 ? (
+                          <div className="rounded-xl border border-dashed border-gray-300 bg-gray-50 px-3 py-2.5 text-xs text-gray-500">這天沒有固定時段，請在下方手動填時間與單價</div>
+                        ) : (
+                          <div className="space-y-2">
+                            {hostSessions.map(session => {
+                              const active = dropInStart === session.start && dropInEnd === session.end;
+                              return (
+                                <button key={session.id} type="button" onClick={() => applySession(session)} className={`w-full rounded-xl border px-3 py-2.5 text-left active:scale-[0.99] ${active ? 'border-orange-500 bg-orange-50' : 'border-gray-200 bg-gray-50'}`}>
+                                  <span className="flex justify-between text-sm font-bold">
+                                    <span className={active ? 'text-orange-700' : 'text-gray-700'}>{active ? '✓ ' : ''}{fmtClock(session.start)} - {fmtClock(session.end, true)}</span>
+                                    <span className="text-orange-600">{session.price ? `$${session.price}` : '免費'}</span>
+                                  </span>
+                                  {session.note.trim() !== '' && <span className="mt-1 block whitespace-pre-line text-[11px] text-gray-500">{session.note}</span>}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {!hideCourtPicker && (
                     <div>
                       <label className="block text-xs font-bold text-gray-500 mb-1.5">勾選場地</label>
                       <div className="flex flex-wrap gap-2">
@@ -1512,6 +1558,7 @@ export default function CalendarPage() {
                         })}
                       </div>
                     </div>
+                    )}
 
                     {hostMode === 'dropIn' && (
                       <div className="bg-gray-50 p-3 rounded-xl border border-dashed border-orange-300 space-y-3">
@@ -1534,10 +1581,12 @@ export default function CalendarPage() {
                           <label className="block text-xs font-bold text-gray-500 mb-1.5">時間</label>
                           <div className="flex items-center space-x-1">
                             <select value={dropInStart} onChange={e => setDropInStart(e.target.value)} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
+                              {!dropInStart && <option value="">請選擇</option>}
                               {DROPIN_START_OPTIONS.map(t => <option key={`ds-${t}`} value={t}>{fmtClock(t)}</option>)}
                             </select>
                             <span className="text-gray-400 text-xs">-</span>
                             <select value={dropInEnd} onChange={e => setDropInEnd(e.target.value)} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded px-1 py-1 text-xs focus:outline-none">
+                              {!dropInEnd && <option value="">請選擇</option>}
                               {DROPIN_END_OPTIONS.map(t => <option key={`de-${t}`} value={t} disabled={t === dropInStart}>{fmtClock(t, true)}</option>)}
                             </select>
                           </div>

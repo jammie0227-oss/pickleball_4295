@@ -1,11 +1,13 @@
 "use client";
 import Link from 'next/link';
 import { useState, useEffect } from 'react';
-import { collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc, getDocs } from 'firebase/firestore';
+import { collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc, getDocs, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useRouter } from 'next/navigation';
 import { ADMIN_PIN_KEY, getEventDate, type EventMap } from '../lib/events';
 import { releaseTeam } from '../lib/releaseTeam';
+import { DAY_NAMES, DROPIN_END_OPTIONS, DROPIN_START_OPTIONS, WEEK_ORDER, fmtClock, getDropInSessions, getVenueType, type DropInSession, type VenueType } from '../lib/dropIn';
+import DropInSchedule from '../lib/DropInSchedule';
 
 const readEvents = async (): Promise<EventMap> => {
   const events: EventMap = {};
@@ -59,6 +61,16 @@ const pricingSignature = (pricing: CourtPricing) => JSON.stringify({
   sundayPricing: normalizeDayPricing(pricing.sundayPricing),
 });
 
+const createSession = (base?: DropInSession): DropInSession => ({
+  days: [],
+  start: '19:00',
+  end: '21:00',
+  price: null,
+  note: '',
+  ...base,
+  id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+});
+
 const getEmptyDayPricing = (): HourPricing[] => Array.from({ length: 24 }, () => ({ isOpen: false, price: 0 }));
 const normalizeDayPricing = (pricing: unknown): HourPricing[] => {
   const entries: unknown[] = Array.isArray(pricing)
@@ -87,6 +99,9 @@ export default function AdminPage() {
   const [parkingNote, setParkingNote] = useState('');
   const [bookingNote, setBookingNote] = useState('');
   const [pricingGroups, setPricingGroups] = useState<PricingGroup[]>([createPricingGroup()]);
+
+  const [venueType, setVenueType] = useState<VenueType>('rental');
+  const [sessions, setSessions] = useState<DropInSession[]>([]);
 
   const router = useRouter();
 
@@ -119,6 +134,7 @@ export default function AdminPage() {
   const openAddModal = () => {
     setEditingId(null); setName(''); setMapUrl(''); setBookingUrl(''); setParkingNote(''); setBookingNote('');
     setPricingGroups([createPricingGroup()]);
+    setVenueType('rental'); setSessions([]);
     setIsModalOpen(true);
   };
 
@@ -164,6 +180,7 @@ export default function AdminPage() {
       group.courts.push(courtName);
     });
     setPricingGroups(Array.from(groupsBySignature.values()));
+    setVenueType(getVenueType(venue)); setSessions(getDropInSessions(venue));
     setIsModalOpen(true);
   };
 
@@ -219,10 +236,26 @@ export default function AdminPage() {
     });
   };
 
+  const updateSession = (id: string, patch: Partial<DropInSession>) => {
+    setSessions(previous => previous.map(s => s.id === id ? { ...s, ...patch } : s));
+  };
+
+  const toggleSessionDay = (id: string, day: number) => {
+    setSessions(previous => previous.map(s => s.id === id
+      ? { ...s, days: s.days.includes(day) ? s.days.filter(d => d !== day) : WEEK_ORDER.filter(d => d === day || s.days.includes(d)) }
+      : s));
+  };
+
   const handleSave = async () => {
     const safeName = typeof name === 'string' ? name.trim() : '';
     const courtNames = Array.from(new Set(pricingGroups.flatMap(group => group.courts)));
-    if (!safeName || courtNames.length === 0) return alert('請填寫場地名稱，並至少新增一個場地選項！');
+    if (!safeName) return alert('請填寫球場名稱！');
+    if (venueType === 'rental' && courtNames.length === 0) return alert('請至少新增一個場地選項！');
+    if (venueType === 'dropIn') {
+      if (sessions.length === 0) return alert('請至少新增一個固定球敘時段！');
+      if (sessions.some(s => s.days.length === 0)) return alert('每個時段都要至少勾選一天！');
+      if (sessions.some(s => s.start === s.end)) return alert('時段的開始與結束時間不能相同！');
+    }
     const defaultGroup = pricingGroups[0] || createPricingGroup();
     const courtPricing: Record<string, CourtPricing> = {};
     pricingGroups.forEach(group => {
@@ -248,10 +281,12 @@ export default function AdminPage() {
       saturdayPricing: normalizeDayPricing(defaultGroup.saturdayPricing),
       sundayPricing: normalizeDayPricing(defaultGroup.sundayPricing),
       courtPricing,
+      venueType,
+      dropInSessions: sessions.map(s => ({ ...s, note: s.note.trim() })),
     };
     
     if (editingId) await updateDoc(doc(db, 'venues', editingId), venueData);
-    else await addDoc(collection(db, 'venues'), { ...venueData, order: venues.length });
+    else await addDoc(collection(db, 'venues'), { ...venueData, order: Math.max(-1, ...venues.map(v => Number(v.order) || 0)) + 1 });
     setIsModalOpen(false);
   };
 
@@ -259,18 +294,17 @@ export default function AdminPage() {
     if (confirm('確定要刪除這個場地嗎？')) await deleteDoc(doc(db, 'venues', id));
   };
 
-  // ✨ 場地排序：交換兩個相鄰場地的 order 值
+  // ✨ 球場排序：交換畫面上的位置後，依序重編 order（舊資料的 order 可能重複或缺少，只交換數值會沒反應）
   const handleMoveVenue = async (index: number, direction: 'up' | 'down') => {
     const targetIndex = direction === 'up' ? index - 1 : index + 1;
     if (targetIndex < 0 || targetIndex >= venues.length) return;
-    const a = venues[index];
-    const b = venues[targetIndex];
-    const orderA = a.order ?? index;
-    const orderB = b.order ?? targetIndex;
-    await Promise.all([
-      updateDoc(doc(db, 'venues', a.id), { order: orderB }),
-      updateDoc(doc(db, 'venues', b.id), { order: orderA }),
-    ]);
+    const next = [...venues];
+    [next[index], next[targetIndex]] = [next[targetIndex], next[index]];
+    const batch = writeBatch(db);
+    next.forEach((venue, order) => {
+      if (venue.order !== order) batch.update(doc(db, 'venues', venue.id), { order });
+    });
+    await batch.commit();
   };
 
   // --- ✨ 成員管理邏輯 (升級版：自動清除未來報名紀錄) ---
@@ -399,6 +433,7 @@ export default function AdminPage() {
                         </div>
                       </div>
                       
+                      {getVenueType(venue) === 'dropIn' ? <DropInSchedule venue={venue} /> : (
                       <div className="rounded-xl border border-gray-200 overflow-hidden text-xs">
                         <div className="flex bg-gray-50 border-b border-gray-200 text-gray-500 font-bold">
                           <div className="w-[28%] py-2 text-center border-r border-gray-200">時段</div>
@@ -415,6 +450,7 @@ export default function AdminPage() {
                           </div>
                         ))}
                       </div>
+                      )}
                     </div>
                   );
                 })
@@ -512,7 +548,15 @@ export default function AdminPage() {
               <div className="space-y-6">
                 <div className="space-y-3">
                   <div>
-                    <label className="block text-xs font-bold text-gray-500 mb-1.5">場地名稱 (必填)</label>
+                    <label className="block text-xs font-bold text-gray-500 mb-1.5">球場類型</label>
+                    <div className="flex space-x-2">
+                      {([['rental', '🎾 包場'], ['dropIn', '🏓 臨打團']] as const).map(([type, label]) => (
+                        <button key={type} type="button" onClick={() => { setVenueType(type); if (type === 'dropIn' && sessions.length === 0) setSessions([createSession()]); }} className={`flex-1 rounded-xl border py-2.5 text-sm font-bold active:scale-95 ${venueType === type ? 'border-emerald-500 bg-emerald-500 text-white' : 'border-gray-200 bg-gray-50 text-gray-500'}`}>{label}</button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-gray-500 mb-1.5">球場名稱 (必填)</label>
                     <input type="text" value={name} onChange={e => setName(e.target.value)} placeholder="例: 竹北運動公園" className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm text-gray-800 font-bold focus:outline-none focus:border-emerald-400" />
                   </div>
                   <div className="flex space-x-3">
@@ -535,6 +579,44 @@ export default function AdminPage() {
                       <input type="text" value={bookingNote} onChange={e => setBookingNote(e.target.value)} placeholder="例: 需先到櫃台報電話換證" className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm text-gray-800 font-bold focus:outline-none focus:border-emerald-400" />
                     </div>
                 </div>
+                {venueType === 'dropIn' && (
+                  <div className="space-y-4">
+                    <h4 className="font-bold text-gray-800">固定球敘時段</h4>
+                    {sessions.map((s, index) => (
+                      <section key={s.id} className="rounded-2xl border-2 border-dashed border-orange-200 bg-white p-4 shadow-sm space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-sm font-bold text-gray-700">時段 {index + 1}</span>
+                          <div className="flex space-x-1.5">
+                            <button type="button" onClick={() => setSessions(previous => [...previous, createSession(s)])} className="rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-[11px] font-bold text-gray-600">複製</button>
+                            <button type="button" onClick={() => setSessions(previous => previous.filter(item => item.id !== s.id))} className="rounded-lg border border-red-100 bg-red-50 px-2.5 py-1.5 text-[11px] font-bold text-red-600">刪除</button>
+                          </div>
+                        </div>
+                        <div className="flex space-x-1">
+                          {WEEK_ORDER.map(day => (
+                            <button key={day} type="button" onClick={() => toggleSessionDay(s.id, day)} className={`flex-1 rounded-lg border py-2 text-xs font-bold active:scale-95 ${s.days.includes(day) ? 'border-orange-500 bg-orange-500 text-white' : 'border-gray-200 bg-gray-50 text-gray-500'}`}>{DAY_NAMES[day]}</button>
+                          ))}
+                        </div>
+                        <div className="flex items-center space-x-2">
+                          <span className="text-xs font-bold text-gray-500">時間</span>
+                          <select value={s.start} onChange={e => updateSession(s.id, { start: e.target.value })} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded-lg px-2 py-2 text-sm font-bold focus:outline-none">
+                            {DROPIN_START_OPTIONS.map(t => <option key={t} value={t}>{fmtClock(t)}</option>)}
+                          </select>
+                          <span className="text-gray-400 text-xs">-</span>
+                          <select value={s.end} onChange={e => updateSession(s.id, { end: e.target.value })} className="text-gray-900 bg-white opacity-100 border border-gray-200 rounded-lg px-2 py-2 text-sm font-bold focus:outline-none">
+                            {DROPIN_END_OPTIONS.map(t => <option key={t} value={t}>{fmtClock(t, true)}</option>)}
+                          </select>
+                        </div>
+                        <div className="flex items-center space-x-2">
+                          <span className="shrink-0 text-xs font-bold text-gray-500">臨打價 $</span>
+                          <input type="number" inputMode="numeric" min={0} value={s.price ?? ''} onChange={e => updateSession(s.id, { price: e.target.value === '' ? null : Math.max(0, Math.round(Number(e.target.value))) })} placeholder="留空＝免費" className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm font-bold text-gray-800 focus:outline-none focus:border-orange-400" />
+                        </div>
+                        <textarea rows={3} value={s.note} onChange={e => updateSession(s.id, { note: e.target.value })} placeholder={'備註（可換行），例如各場地的使用方式'} className="w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-800 focus:outline-none focus:border-orange-400" />
+                      </section>
+                    ))}
+                    <button type="button" onClick={() => setSessions(previous => [...previous, createSession()])} className="w-full rounded-2xl border-2 border-dashed border-orange-300 bg-orange-50 px-4 py-4 text-sm font-extrabold text-orange-700 active:scale-[0.99]">＋ 新增時段</button>
+                  </div>
+                )}
+                {venueType === 'rental' && (
                 <div className="space-y-5">
                   {pricingGroups.map((group, groupIndex) => (
                     <section key={group.id} className="rounded-2xl border-2 border-emerald-100 bg-white p-4 shadow-sm space-y-4">
@@ -605,6 +687,7 @@ export default function AdminPage() {
                   ))}
                   <button type="button" onClick={() => setPricingGroups(previous => [...previous, createPricingGroup()])} className="w-full rounded-2xl border-2 border-dashed border-emerald-300 bg-emerald-50 px-4 py-4 text-sm font-extrabold text-emerald-700 shadow-sm transition-colors hover:bg-emerald-100 active:scale-[0.99]">＋ 新增其他場地與費率</button>
                 </div>
+                )}
               </div>
             </div>
             <div className="absolute bottom-0 left-0 w-full p-6 bg-gradient-to-t from-white via-white to-transparent">
